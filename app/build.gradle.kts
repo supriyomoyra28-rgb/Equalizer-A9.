@@ -11,8 +11,8 @@ android {
         applicationId = "com.taba9plus.quadatmosdsp"
         minSdk = 29
         targetSdk = 34
-        versionCode = 8
-        versionName = "3.1.1"
+        versionCode = 10
+        versionName = "4.2.0"
     }
 
     buildTypes {

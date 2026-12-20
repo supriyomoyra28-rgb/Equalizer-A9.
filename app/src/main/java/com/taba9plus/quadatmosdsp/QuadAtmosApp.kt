@@ -21,14 +21,21 @@ import android.media.AudioManager
 import android.media.AudioPlaybackConfiguration
 import android.media.audiofx.AudioEffect
 import android.media.audiofx.DynamicsProcessing
+import android.media.audiofx.Visualizer
+import android.media.session.MediaController
+import android.media.session.MediaSessionManager
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
 import android.os.IBinder
 import android.os.SystemClock
 import android.provider.Settings
+import android.service.notification.NotificationListenerService
 import android.service.quicksettings.Tile
 import android.service.quicksettings.TileService
+import android.view.KeyEvent
+import android.view.Surface
+import android.view.WindowManager
 import android.widget.Toast
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
@@ -39,6 +46,7 @@ import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.detectDragGestures
 import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -79,15 +87,19 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.darkColorScheme
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.Path
@@ -97,6 +109,7 @@ import androidx.compose.ui.graphics.StrokeJoin
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalLifecycleOwner
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
@@ -104,70 +117,111 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.core.app.NotificationCompat
 import androidx.core.content.ContextCompat
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
+import org.json.JSONArray
+import org.json.JSONObject
 import java.io.BufferedReader
 import java.io.InputStreamReader
+import java.util.Calendar
 import java.util.Locale
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.Executors
+import java.util.concurrent.ScheduledFuture
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicLong
 import kotlin.math.abs
+import kotlin.math.hypot
 import kotlin.math.ln
 import kotlin.math.min
 import kotlin.math.roundToInt
 
 // ============================================================================
-// 1. v3.1 BULLETPROOF ACOUSTIC LAB CONSTANTS, PRESETS & AUTOEQ PARSER
+// 1. v4.2 MASTERPIECE CONSTANTS, 20-BAND PRESETS, HEADPHONE TARGETS & PARSER
 // ============================================================================
 
 object AcousticSpec {
-    const val PREFS_NAME = "quad_atmos_prefs"
-    const val KEY_SCHEMA_VERSION = "tuning_schema_version"
-    const val CURRENT_SCHEMA_VERSION = 7
+    const val PREFS_NAME = "quad_atmos_v42_prefs"
     const val KEY_MASTER_ENABLED = "master_enabled"
     const val KEY_ACTIVE_PRESET = "active_preset"
     const val KEY_HEADPHONE_TARGET = "headphone_target"
-    const val KEY_EQ_BAND_PREFIX = "eq_band_"
-    const val KEY_CUSTOM_AUTOEQ_PREAMP = "custom_autoeq_preamp"
-    const val KEY_CUSTOM_AUTOEQ_BAND_PREFIX = "custom_autoeq_band_"
-    const val KEY_CUSTOM_AUTOEQ_HAS_DATA = "custom_autoeq_has_data"
+    const val KEY_BED_PLACEMENT = "bed_placement"
+    const val KEY_VOICE_LOCK = "voice_lock"
+    const val KEY_NEIGHBOR_SMOOTH = "neighbor_smooth"
+    const val KEY_LR_BALANCE = "lr_balance_db"
+    const val KEY_AUTO_SWITCH = "auto_switch_enabled"
+    const val KEY_BANDS_JSON = "live_bands_20"
+    const val KEY_MBC_OVERRIDES_JSON = "mbc_overrides"
+    const val KEY_PROFILES_JSON = "saved_profiles_json"
     const val ADB_DUMP_COMMAND =
         "adb shell pm grant com.taba9plus.quadatmosdsp android.permission.DUMP"
 
+    const val BAND_COUNT = 20
     const val IPC_THROTTLE_MS = 30L
+    const val MORPH_STEPS = 5
+    const val MORPH_STEP_MS = 45L
     const val DUMP_DEBOUNCE_MS = 2000L
 
+    // Exact 20-Band 1/2-Octave Display Labels
     val EQ_LABELS: List<String> = listOf(
-        "31", "62", "125", "250", "500", "1k", "2k", "4k", "8k", "16k"
+        "31", "45", "63", "90", "125", "180", "250", "355", "500", "710",
+        "1k", "1.4k", "2k", "2.8k", "4k", "5.6k", "8k", "11.2k", "16k", "20k"
     )
 
     val EQ_CENTERS_HZ: FloatArray = floatArrayOf(
-        31f, 62f, 125f, 250f, 500f, 1000f, 2000f, 4000f, 8000f, 16000f
+        31f, 45f, 63f, 90f, 125f, 180f, 250f, 355f, 500f, 710f,
+        1000f, 1400f, 2000f, 2800f, 4000f, 5600f, 8000f, 11200f, 16000f, 20000f
     )
 
-    // Exact geometric contiguous upper-edge cutoffs (Hz)
+    // Exact Contiguous Upper-Edge Cutoffs (Hz) for Android DynamicsProcessing
     val EQ_CUTOFFS_HZ: FloatArray = floatArrayOf(
-        44f, 88f, 177f, 354f, 707f, 1414f, 2828f, 5657f, 11314f, 20000f
+        38f, 53f, 75f, 106f, 150f, 212f, 300f, 420f, 600f, 850f,
+        1200f, 1700f, 2400f, 3350f, 4750f, 6700f, 9500f, 13400f, 18000f, 20000f
     )
 
-    // Split 3-Band MBC cutoffs (Hz)
+    // Split 3-Band MBC Cutoffs (Hz): [0..200], [200..4000], [4000..20000]
     val MBC_CUTOFFS_HZ: FloatArray = floatArrayOf(200f, 4000f, 20000f)
 
-    // Domain A (Tab A9+ Quad Speakers) Pre-EQ sub-bass excursion shield
-    const val SPEAKER_SHIELD_BAND0_DB = -2.5f
-    const val SPEAKER_SHIELD_BAND1_DB = -1.5f
+    // Pre-EQ Quad Speaker Sub-Bass Excursion Shield
+    const val SHIELD_BAND0_DB = -3.0f  // < 38 Hz
+    const val SHIELD_BAND1_DB = -2.0f  // 38 - 53 Hz
+    const val SHIELD_BAND2_DB = -1.5f  // 53 - 75 Hz
+
+    // Pre-EQ Bed / Pillow Flat Compensation
+    const val BED_MUD_CUT_DB = -2.0f   // 212 - 600 Hz (bands 6, 7, 8)
+    const val BED_AIR_LIFT_DB = 1.5f   // 6.7k - 13.4k Hz (bands 16, 17)
+
+    // Quick Voice Lock Delta
+    const val VOICE_LOCK_MID_CUT_DB = -1.5f  // 125 - 250 Hz (bands 4, 5, 6)
+    const val VOICE_LOCK_VOCAL_UP_DB = 1.5f  // 1k - 2.8k Hz (bands 10, 11, 12, 13)
 
     const val MBC_SOFT_KNEE_DB = 6.0f
     const val LIMITER_RATIO = 15.0f
     const val LIMITER_RELEASE_MS = 70.0f
     const val LIMITER_POST_GAIN_DB = 0.0f
     const val LIMITER_LINK_GROUP = 0
+
+    val SLEEP_TIMER_OPTIONS_MIN: List<Int> = listOf(0, 15, 30, 45, 60, 90)
 }
+
+data class MbcConfigState(
+    val mbcActive: Boolean = false,
+    val thresholdDb: Float = -22.0f,
+    val band0Ratio: Float = 2.0f,
+    val band1Ratio: Float = 2.0f,
+    val band2Ratio: Float = 2.0f,
+    val vocalLiftDb: Float = 0.0f,
+    val foleyLiftDb: Float = 0.0f,
+    val attackMs: Float = 3.5f,
+    val releaseMs: Float = 105.0f,
+    val limiterCeilingDb: Float = -1.5f,
+    val limiterAttackMs: Float = 1.0f
+)
 
 enum class SoundPreset(
     val title: String,
@@ -175,139 +229,104 @@ enum class SoundPreset(
     val referenceDna: String,
     val dolbyTip: String,
     val preGainDb: Float,
-    val limiterThresholdDb: Float,
-    val eqGains: FloatArray,
-    val mbcEnabled: Boolean,
-    val mbcThresholdDb: Float,
-    val mbcBand0Ratio: Float,
-    val mbcBand1Ratio: Float,
-    val mbcBand2Ratio: Float,
-    val mbcVocalGainDb: Float,
-    val mbcFoleyGainDb: Float,
-    val mbcAttackMs: Float,
-    val mbcReleaseMs: Float,
-    val limiterAttackMs: Float,
+    val eqGains20: FloatArray,
+    val mbcDefaults: MbcConfigState,
     val isHorrorMode: Boolean
 ) {
     SPATIAL_360(
         title = "360 Spatial",
-        subtitle = "Fraunhofer / Sony Spatial Air & Quad Width",
-        referenceDna = "Fraunhofer • Sony 360",
+        subtitle = "Sony / Fraunhofer Wide Quad Stage & Air",
+        referenceDna = "Sony 360 • Fraunhofer • Dirac",
         dolbyTip = "Dolby: MOVIE",
         preGainDb = -4.0f,
-        limiterThresholdDb = -1.5f,
-        eqGains = floatArrayOf(-4.5f, -2.5f, 2.5f, 1.5f, -2.5f, 0.5f, 2.0f, -1.5f, 3.0f, 3.5f),
-        mbcEnabled = true,
-        mbcThresholdDb = -22.0f,
-        mbcBand0Ratio = 2.0f,
-        mbcBand1Ratio = 2.0f,
-        mbcBand2Ratio = 2.0f,
-        mbcVocalGainDb = 1.5f,
-        mbcFoleyGainDb = 0.0f,
-        mbcAttackMs = 4.0f,
-        mbcReleaseMs = 100.0f,
-        limiterAttackMs = 1.0f,
+        eqGains20 = floatArrayOf(
+            -4.5f, -3.5f, -2.5f, 0.5f, 2.5f, 2.0f, 1.5f, -0.5f, -2.5f, -1.0f,
+            0.5f, 1.2f, 2.0f, 0.5f, -1.5f, 0.8f, 3.0f, 3.2f, 3.5f, 2.5f
+        ),
+        mbcDefaults = MbcConfigState(
+            mbcActive = true, thresholdDb = -22.0f,
+            band0Ratio = 2.0f, band1Ratio = 2.0f, band2Ratio = 2.0f,
+            vocalLiftDb = 1.5f, foleyLiftDb = 0.0f,
+            attackMs = 4.0f, releaseMs = 100.0f,
+            limiterCeilingDb = -1.5f, limiterAttackMs = 1.0f
+        ),
         isHorrorMode = false
     ),
     SONG_CLEAR(
         title = "Song (Clear)",
-        subtitle = "Harman + JM-1 Crystal Reference (MBC OFF)",
-        referenceDna = "Harman • JM-1 • Pure Crest",
+        subtitle = "Harman + JM-1 Pure Musical Crest (1:1 MBC)",
+        referenceDna = "Harman • JM-1 • Transparent 1:1",
         dolbyTip = "Dolby: MUSIC",
         preGainDb = -4.0f,
-        limiterThresholdDb = -1.2f,
-        eqGains = floatArrayOf(-4.0f, -2.0f, 3.0f, 2.0f, -1.0f, 1.5f, 2.0f, -1.0f, 2.5f, 3.0f),
-        mbcEnabled = false,
-        mbcThresholdDb = -10.0f,
-        mbcBand0Ratio = 1.0f,
-        mbcBand1Ratio = 1.0f,
-        mbcBand2Ratio = 1.0f,
-        mbcVocalGainDb = 0.0f,
-        mbcFoleyGainDb = 0.0f,
-        mbcAttackMs = 4.0f,
-        mbcReleaseMs = 100.0f,
-        limiterAttackMs = 1.0f,
+        eqGains20 = floatArrayOf(
+            -4.0f, -3.0f, -2.0f, 1.0f, 3.0f, 2.5f, 2.0f, 0.5f, -1.0f, 0.2f,
+            1.5f, 1.8f, 2.0f, 0.5f, -1.0f, 0.8f, 2.5f, 2.8f, 3.0f, 2.0f
+        ),
+        mbcDefaults = MbcConfigState(
+            mbcActive = false, thresholdDb = 0.0f,
+            band0Ratio = 1.0f, band1Ratio = 1.0f, band2Ratio = 1.0f,
+            vocalLiftDb = 0.0f, foleyLiftDb = 0.0f,
+            attackMs = 4.0f, releaseMs = 100.0f,
+            limiterCeilingDb = -1.2f, limiterAttackMs = 1.0f
+        ),
         isHorrorMode = false
     ),
     SUNDAY_SUSPENSE(
         title = "Sunday Suspense",
-        subtitle = "Sennheiser / Neumann Broadcast Voice + Foley",
+        subtitle = "Sennheiser Broadcast Narration + Rain/Foley",
         referenceDna = "Sennheiser • Neumann • EBU R128",
         dolbyTip = "Dolby: MOVIE",
         preGainDb = -4.5f,
-        limiterThresholdDb = -2.0f,
-        eqGains = floatArrayOf(-5.0f, -3.0f, 2.5f, 3.0f, -1.5f, 2.5f, 3.5f, -0.5f, 2.0f, 1.5f),
-        mbcEnabled = true,
-        mbcThresholdDb = -26.0f,
-        mbcBand0Ratio = 3.0f,
-        mbcBand1Ratio = 3.0f,
-        mbcBand2Ratio = 3.0f,
-        mbcVocalGainDb = 2.5f,
-        mbcFoleyGainDb = 0.0f,
-        mbcAttackMs = 3.0f,
-        mbcReleaseMs = 110.0f,
-        limiterAttackMs = 1.0f,
+        eqGains20 = floatArrayOf(
+            -5.0f, -4.0f, -3.0f, 0.0f, 2.5f, 2.8f, 3.0f, 0.8f, -1.5f, 0.5f,
+            2.5f, 3.0f, 3.5f, 1.5f, -0.5f, 0.8f, 2.0f, 1.8f, 1.5f, 1.0f
+        ),
+        mbcDefaults = MbcConfigState(
+            mbcActive = true, thresholdDb = -26.0f,
+            band0Ratio = 3.0f, band1Ratio = 3.0f, band2Ratio = 3.0f,
+            vocalLiftDb = 2.5f, foleyLiftDb = 0.0f,
+            attackMs = 3.0f, releaseMs = 110.0f,
+            limiterCeilingDb = -2.0f, limiterAttackMs = 1.0f
+        ),
         isHorrorMode = false
     ),
     NIGHT_MODE(
         title = "Night Mode",
-        subtitle = "Bose / ISO-226 Low-Volume Balance",
+        subtitle = "Bose / ISO-226 Low-Volume Warm Balance",
         referenceDna = "Bose • ISO-226 Loudness",
         dolbyTip = "Dolby: MUSIC",
         preGainDb = -3.5f,
-        limiterThresholdDb = -3.5f,
-        eqGains = floatArrayOf(-6.0f, -4.0f, 1.5f, 2.0f, 0.0f, 2.5f, 2.0f, -2.0f, -1.5f, -2.5f),
-        mbcEnabled = true,
-        mbcThresholdDb = -32.0f,
-        mbcBand0Ratio = 5.0f,
-        mbcBand1Ratio = 5.0f,
-        mbcBand2Ratio = 5.0f,
-        mbcVocalGainDb = 4.0f,
-        mbcFoleyGainDb = 0.0f,
-        mbcAttackMs = 2.5f,
-        mbcReleaseMs = 120.0f,
-        limiterAttackMs = 1.0f,
+        eqGains20 = floatArrayOf(
+            -6.0f, -5.0f, -4.0f, -1.0f, 1.5f, 1.8f, 2.0f, 1.0f, 0.0f, 1.2f,
+            2.5f, 2.2f, 2.0f, 0.0f, -2.0f, -1.8f, -1.5f, -2.0f, -2.5f, -3.0f
+        ),
+        mbcDefaults = MbcConfigState(
+            mbcActive = true, thresholdDb = -32.0f,
+            band0Ratio = 5.0f, band1Ratio = 5.0f, band2Ratio = 5.0f,
+            vocalLiftDb = 4.0f, foleyLiftDb = 0.0f,
+            attackMs = 2.5f, releaseMs = 120.0f,
+            limiterCeilingDb = -3.5f, limiterAttackMs = 1.0f
+        ),
         isHorrorMode = false
     ),
     NIGHT_HORROR_SUSPENSE(
         title = "Night Horror Suspense",
-        subtitle = "Whisper Compander + 4kHz Jumpscare Shield",
+        subtitle = "Whispers Up + 4kHz Jumpscare & Thunder Shield",
         referenceDna = "6.5:1 Thunder • +3.5dB Whisper",
         dolbyTip = "Dolby: MOVIE @ 15-25% Vol",
         preGainDb = -4.5f,
-        limiterThresholdDb = -4.0f,
-        eqGains = floatArrayOf(-6.5f, -4.5f, 2.0f, 2.5f, -1.5f, 3.0f, 3.5f, -2.5f, 1.5f, -1.0f),
-        mbcEnabled = true,
-        mbcThresholdDb = -30.0f,
-        mbcBand0Ratio = 6.5f,
-        mbcBand1Ratio = 4.0f,
-        mbcBand2Ratio = 3.5f,
-        mbcVocalGainDb = 3.5f,
-        mbcFoleyGainDb = 2.0f,
-        mbcAttackMs = 1.5f,
-        mbcReleaseMs = 110.0f,
-        limiterAttackMs = 0.5f,
+        eqGains20 = floatArrayOf(
+            -6.5f, -5.5f, -4.5f, -1.0f, 2.0f, 2.2f, 2.5f, 0.5f, -1.5f, 0.8f,
+            3.0f, 3.2f, 3.5f, 0.5f, -2.5f, -0.5f, 1.5f, 0.2f, -1.0f, -1.5f
+        ),
+        mbcDefaults = MbcConfigState(
+            mbcActive = true, thresholdDb = -30.0f,
+            band0Ratio = 6.5f, band1Ratio = 4.0f, band2Ratio = 3.5f,
+            vocalLiftDb = 3.5f, foleyLiftDb = 2.0f,
+            attackMs = 1.5f, releaseMs = 110.0f,
+            limiterCeilingDb = -4.0f, limiterAttackMs = 0.5f
+        ),
         isHorrorMode = true
-    ),
-    CUSTOM_AUTOEQ(
-        title = "Custom AutoEq",
-        subtitle = "Imported AutoEq / Squiglink 10-Band Slot",
-        referenceDna = "AutoEq • Squiglink User Target",
-        dolbyTip = "Dolby: MUSIC / MOVIE",
-        preGainDb = -3.5f,
-        limiterThresholdDb = -1.5f,
-        eqGains = floatArrayOf(0f, 0f, 0f, 0f, 0f, 0f, 0f, 0f, 0f, 0f),
-        mbcEnabled = false,
-        mbcThresholdDb = -18.0f,
-        mbcBand0Ratio = 1.0f,
-        mbcBand1Ratio = 1.0f,
-        mbcBand2Ratio = 1.0f,
-        mbcVocalGainDb = 0.0f,
-        mbcFoleyGainDb = 0.0f,
-        mbcAttackMs = 3.5f,
-        mbcReleaseMs = 105.0f,
-        limiterAttackMs = 1.0f,
-        isHorrorMode = false
     );
 
     fun next(): SoundPreset {
@@ -320,138 +339,163 @@ enum class HeadphoneTarget(
     val title: String,
     val subtitle: String,
     val preGainDb: Float,
-    val eqGains: FloatArray
+    val eqGains20: FloatArray
 ) {
     HARMAN_OE_2018(
         title = "Harman OE 2018",
         subtitle = "Harman Over-Ear Reference Target",
         preGainDb = -4.5f,
-        eqGains = floatArrayOf(3.5f, 3.0f, 1.0f, -0.5f, 0.0f, 1.0f, 2.5f, 1.5f, 0.5f, 1.0f)
+        eqGains20 = floatArrayOf(
+            3.5f, 3.3f, 3.0f, 2.0f, 1.0f, 0.2f, -0.5f, -0.2f, 0.0f, 0.5f,
+            1.0f, 1.8f, 2.5f, 2.0f, 1.5f, 1.0f, 0.5f, 0.8f, 1.0f, 0.8f
+        )
     ),
     SQUIG_JM1_STUDIO(
         title = "Squig JM-1 Studio",
-        subtitle = "B&K 5128 Diffuse-Field Neutral",
+        subtitle = "B&K 5128 Diffuse-Field Studio Neutral",
         preGainDb = -3.5f,
-        eqGains = floatArrayOf(2.0f, 1.5f, 0.5f, -0.5f, 0.5f, 1.5f, 2.0f, 0.5f, 1.0f, 1.5f)
+        eqGains20 = floatArrayOf(
+            2.0f, 1.8f, 1.5f, 1.0f, 0.5f, 0.0f, -0.5f, 0.0f, 0.5f, 1.0f,
+            1.5f, 1.8f, 2.0f, 1.2f, 0.5f, 0.8f, 1.0f, 1.2f, 1.5f, 1.0f
+        )
     ),
     ORATORY_VOCAL_HD(
         title = "Oratory1990 HD600",
         subtitle = "Sennheiser HD600 Midrange Realism",
         preGainDb = -3.5f,
-        eqGains = floatArrayOf(1.5f, 2.0f, 1.0f, 0.5f, 0.5f, 2.0f, 2.5f, 0.5f, 1.0f, 0.5f)
+        eqGains20 = floatArrayOf(
+            1.5f, 1.8f, 2.0f, 1.5f, 1.0f, 0.8f, 0.5f, 0.5f, 0.5f, 1.2f,
+            2.0f, 2.2f, 2.5f, 1.5f, 0.5f, 0.8f, 1.0f, 0.8f, 0.5f, 0.2f
+        )
     ),
     AUTOEQ_MUD_CLEANUP(
         title = "AutoEq Mud Cleanup",
-        subtitle = "Sony / Bose 125-250Hz Mud Cut",
+        subtitle = "Sony / Bose 125-250Hz Mud Cleanup",
         preGainDb = -4.0f,
-        eqGains = floatArrayOf(2.0f, 1.0f, -2.5f, -3.0f, -0.5f, 1.5f, 2.5f, 1.0f, 2.0f, 2.5f)
+        eqGains20 = floatArrayOf(
+            2.0f, 1.5f, 1.0f, -0.8f, -2.5f, -2.8f, -3.0f, -1.8f, -0.5f, 0.5f,
+            1.5f, 2.0f, 2.5f, 1.8f, 1.0f, 1.5f, 2.0f, 2.2f, 2.5f, 2.0f
+        )
     )
 }
 
-data class ParsedAutoEqResult(
+data class SavedLabProfile(
+    val name: String,
     val preampDb: Float,
-    val bands: List<Float>
+    val bands20: List<Float>,
+    val mbc: MbcConfigState
 )
 
-object AutoEqParser {
+object AutoEq20Parser {
     private val PREAMP_REGEX = Regex("""Preamp:\s*([+-]?\d+(?:\.\d+)?)""", RegexOption.IGNORE_CASE)
     private val FILTER_FC_GAIN_REGEX = Regex(
         """Fc\s+(\d+(?:\.\d+)?)\s*Hz.*?Gain\s+([+-]?\d+(?:\.\d+)?)\s*dB""",
         RegexOption.IGNORE_CASE
     )
-    private val GAIN_ONLY_REGEX = Regex("""Gain\s+([+-]?\d+(?:\.\d+)?)""", RegexOption.IGNORE_CASE)
     private val GRAPHIC_PAIR_REGEX = Regex("""(\d+(?:\.\d+)?)\s+([+-]?\d+(?:\.\d+)?)""")
     private val NUMBER_REGEX = Regex("""[+-]?\d+(?:\.\d+)?""")
 
-    fun parse(rawInput: String): ParsedAutoEqResult? {
+    fun parseTo20Bands(rawInput: String): Pair<Float, List<Float>>? {
         val text = rawInput.trim()
         if (text.isEmpty()) return null
 
-        val parsedPreamp = PREAMP_REGEX.find(text)?.groupValues?.getOrNull(1)?.toFloatOrNull() ?: -3.5f
+        val preamp = PREAMP_REGEX.find(text)?.groupValues?.getOrNull(1)?.toFloatOrNull() ?: -3.5f
 
         if (text.contains("GraphicEQ:", ignoreCase = true)) {
-            val afterColon = text.substringAfter(":", "")
-            val pairs = GRAPHIC_PAIR_REGEX.findAll(afterColon).mapNotNull { m ->
+            val after = text.substringAfter(":", "")
+            val pairs = GRAPHIC_PAIR_REGEX.findAll(after).mapNotNull { m ->
                 val f = m.groupValues[1].toFloatOrNull()
                 val g = m.groupValues[2].toFloatOrNull()
                 if (f != null && g != null && f > 0f) f to g else null
             }.toList()
             if (pairs.size >= 5) {
-                val mapped = AcousticSpec.EQ_CENTERS_HZ.map { center ->
-                    val nearest = pairs.minByOrNull { (freq, _) ->
-                        abs(ln(freq.toDouble()) - ln(center.toDouble()))
-                    }
-                    (nearest?.second ?: 0f).coerceIn(-10f, 10f)
-                }
-                return ParsedAutoEqResult(preampDb = parsedPreamp, bands = mapped)
+                return preamp to mapFreqPairsTo20(pairs)
             }
         }
 
-        val fcGainMatches = FILTER_FC_GAIN_REGEX.findAll(text).mapNotNull { m ->
+        val fcPairs = FILTER_FC_GAIN_REGEX.findAll(text).mapNotNull { m ->
             val f = m.groupValues[1].toFloatOrNull()
             val g = m.groupValues[2].toFloatOrNull()
             if (f != null && g != null && f > 0f) f to g else null
         }.toList()
-        if (fcGainMatches.size >= 5) {
-            val mapped = if (fcGainMatches.size == 10) {
-                fcGainMatches.map { it.second.coerceIn(-10f, 10f) }
-            } else {
-                AcousticSpec.EQ_CENTERS_HZ.map { center ->
-                    val nearest = fcGainMatches.minByOrNull { (freq, _) ->
-                        abs(ln(freq.toDouble()) - ln(center.toDouble()))
-                    }
-                    (nearest?.second ?: 0f).coerceIn(-10f, 10f)
-                }
-            }
-            return ParsedAutoEqResult(preampDb = parsedPreamp, bands = mapped)
-        }
-
-        val gainMatches = GAIN_ONLY_REGEX.findAll(text).mapNotNull {
-            it.groupValues[1].toFloatOrNull()?.coerceIn(-10f, 10f)
-        }.toList()
-        if (gainMatches.size >= 10) {
-            return ParsedAutoEqResult(preampDb = parsedPreamp, bands = gainMatches.take(10))
+        if (fcPairs.size >= 5) {
+            return preamp to mapFreqPairsTo20(fcPairs)
         }
 
         val cleaned = text.replace(PREAMP_REGEX, "")
         val nums = NUMBER_REGEX.findAll(cleaned).mapNotNull {
             it.value.toFloatOrNull()?.coerceIn(-10f, 10f)
         }.toList()
-        if (nums.size >= 10) {
-            return ParsedAutoEqResult(preampDb = parsedPreamp, bands = nums.take(10))
-        }
 
-        return null
+        return when {
+            nums.size >= 20 -> preamp to nums.take(20)
+            nums.size >= 10 -> {
+                // Smoothly upsample 10-band numbers to 20 half-octave bands
+                val ten = nums.take(10)
+                val up20 = List(20) { i ->
+                    val pos = (i / 2.0f)
+                    val lo = pos.toInt().coerceIn(0, 9)
+                    val hi = (lo + 1).coerceIn(0, 9)
+                    val frac = pos - lo
+                    (ten[lo] + (ten[hi] - ten[lo]) * frac).coerceIn(-10f, 10f)
+                }
+                preamp to up20
+            }
+            else -> null
+        }
+    }
+
+    private fun mapFreqPairsTo20(pairs: List<Pair<Float, Float>>): List<Float> {
+        return AcousticSpec.EQ_CENTERS_HZ.map { center ->
+            val nearest = pairs.minByOrNull { (freq, _) ->
+                abs(ln(freq.toDouble()) - ln(center.toDouble()))
+            }
+            (nearest?.second ?: 0f).coerceIn(-10f, 10f)
+        }
     }
 }
 
 // ============================================================================
-// 2. 90Hz ZERO-JANK STATE REPOSITORY (30ms BACKGROUND IPC & PREFS THROTTLER)
+// 2. 90Hz ZERO-JANK STATE, SILKY 250ms MORPHING, SLEEP TIMER & JSON PROFILES
 // ============================================================================
 
 data class DspUiState(
     val isMasterEnabled: Boolean = true,
-    val isAbBypassHeld: Boolean = false,
+    val isAbFlatHeld: Boolean = false,
     val activePreset: SoundPreset = SoundPreset.SONG_CLEAR,
     val activeHeadphoneTarget: HeadphoneTarget = HeadphoneTarget.HARMAN_OE_2018,
-    val liveBands: List<Float> = SoundPreset.SONG_CLEAR.eqGains.toList(),
+    val activeCustomProfileName: String? = null,
+    val liveBands: List<Float> = SoundPreset.SONG_CLEAR.eqGains20.toList(),
+    val mbc: MbcConfigState = SoundPreset.SONG_CLEAR.mbcDefaults,
+    val isBedPlacement: Boolean = false,
+    val isVoiceLockEnabled: Boolean = false,
+    val isNeighborSmoothEnabled: Boolean = true,
+    val lrBalanceDb: Float = 0.0f,
+    val isReverseLandscape: Boolean = false,
     val effectivePreGainDb: Float = -4.5f,
-    val customAutoEqPreampDb: Float = -3.5f,
-    val customAutoEqBands: List<Float> = List(10) { 0f },
-    val hasCustomAutoEq: Boolean = false,
+    val sleepTimerRemainingSec: Int = 0,
+    val sleepFadeDb: Float = 0.0f,
+    val isFftEnabled: Boolean = false,
+    val isAutoSwitchEnabled: Boolean = false,
+    val lastAutoSwitchedPkg: String? = null,
     val isHeadphoneConnected: Boolean = false,
     val isDumpPermissionGranted: Boolean = false,
     val activeSessionCount: Int = 0,
-    val spatializerStatus: String = "DOLBY READY"
+    val primaryActiveSessionId: Int = 0,
+    val spatializerStatus: String = "DOLBY READY",
+    val savedProfiles: List<SavedLabProfile> = emptyList()
 )
 
 object DspStateRepository {
     private val _state = MutableStateFlow(DspUiState())
     val state: StateFlow<DspUiState> = _state.asStateFlow()
 
-    // Dedicated single-thread background executor for all Binder IPC & SharedPreferences writes
-    private val ioAndDspExecutor = Executors.newSingleThreadScheduledExecutor()
-    private val pendingThrottledFlush = AtomicBoolean(false)
+    private val _fftBars = MutableStateFlow(List(32) { 0f })
+    val fftBars: StateFlow<List<Float>> = _fftBars.asStateFlow()
+
+    private val dspExecutor = Executors.newSingleThreadExecutor()
+    private val scheduler = Executors.newSingleThreadScheduledExecutor()
+    private val pendingFlush = AtomicBoolean(false)
 
     @Volatile
     private var appContext: Context? = null
@@ -460,55 +504,121 @@ object DspStateRepository {
     private var initialized = false
 
     @Volatile
-    private var onBackgroundApplyListener: (() -> Unit)? = null
+    private var activeMorphTask: ScheduledFuture<*>? = null
 
-    fun setOnBackgroundApplyListener(listener: (() -> Unit)?) {
-        onBackgroundApplyListener = listener
+    @Volatile
+    private var activeSleepTask: ScheduledFuture<*>? = null
+
+    @Volatile
+    private var onApplyHardwareListener: (() -> Unit)? = null
+
+    fun setOnApplyHardwareListener(listener: (() -> Unit)?) {
+        onApplyHardwareListener = listener
     }
 
-    // Always-negative Dolby Atmos Pre-Gain safety: min(basePreGainDb, -(maxPositiveBoost + 1.5f))
-    fun computeSafePreGainDb(basePreGainDb: Float, bands: List<Float>): Float {
-        val maxPositiveBoost = (bands.maxOrNull() ?: 0f).coerceAtLeast(0f)
-        return min(basePreGainDb, -(maxPositiveBoost + 1.5f))
+    fun updateFftBars(bars: List<Float>) {
+        _fftBars.value = bars
     }
 
-    private fun scheduleThrottledPersistAndApply(immediate: Boolean = false) {
-        val delayMs = if (immediate) 0L else AcousticSpec.IPC_THROTTLE_MS
-        if (!pendingThrottledFlush.compareAndSet(false, true)) return
+    fun clearFftBars() {
+        _fftBars.value = List(32) { 0f }
+    }
+
+    fun computeEffectivePostEqBands(st: DspUiState): List<Float> {
+        if (!st.isVoiceLockEnabled) return st.liveBands
+        return st.liveBands.mapIndexed { idx, g ->
+            val delta = when (idx) {
+                4, 5, 6 -> AcousticSpec.VOICE_LOCK_MID_CUT_DB
+                10, 11, 12, 13 -> AcousticSpec.VOICE_LOCK_VOCAL_UP_DB
+                else -> 0f
+            }
+            (g + delta).coerceIn(-10f, 10f)
+        }
+    }
+
+    fun computeSafePreGainDb(st: DspUiState): Float {
+        val effBands = computeEffectivePostEqBands(st)
+        val maxPostBoost = (effBands.maxOrNull() ?: 0f).coerceAtLeast(0f)
+        val bedBoost = if (!st.isHeadphoneConnected && st.isBedPlacement) AcousticSpec.BED_AIR_LIFT_DB else 0f
+        val maxBoost = maxPostBoost + bedBoost
+        val basePre = when {
+            st.activeCustomProfileName != null ->
+                st.savedProfiles.firstOrNull { it.name == st.activeCustomProfileName }?.preampDb
+                    ?: st.activePreset.preGainDb
+            st.isHeadphoneConnected -> st.activeHeadphoneTarget.preGainDb
+            else -> st.activePreset.preGainDb
+        }
+        return min(basePre, -(maxBoost + 1.5f))
+    }
+
+    private fun scheduleThrottledApplyAndSave(immediate: Boolean = false) {
+        val delay = if (immediate) 0L else AcousticSpec.IPC_THROTTLE_MS
+        if (!pendingFlush.compareAndSet(false, true)) return
         try {
-            ioAndDspExecutor.schedule({
-                pendingThrottledFlush.set(false)
-                val ctx = appContext
-                val snapshot = _state.value
-                if (ctx != null) {
+            scheduler.schedule({
+                pendingFlush.set(false)
+                dspExecutor.execute {
+                    persistSnapshot()
                     try {
-                        val editor = ctx.getSharedPreferences(
-                            AcousticSpec.PREFS_NAME,
-                            Context.MODE_PRIVATE
-                        ).edit()
-                        editor.putInt(AcousticSpec.KEY_SCHEMA_VERSION, AcousticSpec.CURRENT_SCHEMA_VERSION)
-                        editor.putBoolean(AcousticSpec.KEY_MASTER_ENABLED, snapshot.isMasterEnabled)
-                        editor.putString(AcousticSpec.KEY_ACTIVE_PRESET, snapshot.activePreset.name)
-                        editor.putString(AcousticSpec.KEY_HEADPHONE_TARGET, snapshot.activeHeadphoneTarget.name)
-                        editor.putBoolean(AcousticSpec.KEY_CUSTOM_AUTOEQ_HAS_DATA, snapshot.hasCustomAutoEq)
-                        editor.putFloat(AcousticSpec.KEY_CUSTOM_AUTOEQ_PREAMP, snapshot.customAutoEqPreampDb)
-                        snapshot.liveBands.forEachIndexed { idx, gain ->
-                            editor.putFloat("${AcousticSpec.KEY_EQ_BAND_PREFIX}$idx", gain)
-                        }
-                        snapshot.customAutoEqBands.forEachIndexed { idx, gain ->
-                            editor.putFloat("${AcousticSpec.KEY_CUSTOM_AUTOEQ_BAND_PREFIX}$idx", gain)
-                        }
-                        editor.apply()
+                        onApplyHardwareListener?.invoke()
                     } catch (_: Throwable) {
                     }
                 }
-                try {
-                    onBackgroundApplyListener?.invoke()
-                } catch (_: Throwable) {
-                }
-            }, delayMs, TimeUnit.MILLISECONDS)
+            }, delay, TimeUnit.MILLISECONDS)
         } catch (_: Throwable) {
-            pendingThrottledFlush.set(false)
+            pendingFlush.set(false)
+        }
+    }
+
+    private fun persistSnapshot() {
+        val ctx = appContext ?: return
+        val st = _state.value
+        try {
+            val bandsArr = JSONArray().apply { st.liveBands.forEach { put(it.toDouble()) } }
+            val mbcObj = JSONObject().apply {
+                put("mbcActive", st.mbc.mbcActive)
+                put("thresholdDb", st.mbc.thresholdDb.toDouble())
+                put("b0", st.mbc.band0Ratio.toDouble())
+                put("b1", st.mbc.band1Ratio.toDouble())
+                put("b2", st.mbc.band2Ratio.toDouble())
+                put("vLift", st.mbc.vocalLiftDb.toDouble())
+                put("fLift", st.mbc.foleyLiftDb.toDouble())
+                put("att", st.mbc.attackMs.toDouble())
+                put("rel", st.mbc.releaseMs.toDouble())
+                put("limC", st.mbc.limiterCeilingDb.toDouble())
+                put("limA", st.mbc.limiterAttackMs.toDouble())
+            }
+            val profArr = JSONArray()
+            st.savedProfiles.forEach { p ->
+                val obj = JSONObject()
+                obj.put("name", p.name)
+                obj.put("preampDb", p.preampDb.toDouble())
+                obj.put("bands", JSONArray().apply { p.bands20.forEach { put(it.toDouble()) } })
+                obj.put("mbcActive", p.mbc.mbcActive)
+                obj.put("thresholdDb", p.mbc.thresholdDb.toDouble())
+                obj.put("b0", p.mbc.band0Ratio.toDouble())
+                obj.put("b1", p.mbc.band1Ratio.toDouble())
+                obj.put("b2", p.mbc.band2Ratio.toDouble())
+                obj.put("vLift", p.mbc.vocalLiftDb.toDouble())
+                obj.put("fLift", p.mbc.foleyLiftDb.toDouble())
+                obj.put("limC", p.mbc.limiterCeilingDb.toDouble())
+                profArr.put(obj)
+            }
+
+            ctx.getSharedPreferences(AcousticSpec.PREFS_NAME, Context.MODE_PRIVATE).edit()
+                .putBoolean(AcousticSpec.KEY_MASTER_ENABLED, st.isMasterEnabled)
+                .putString(AcousticSpec.KEY_ACTIVE_PRESET, st.activePreset.name)
+                .putString(AcousticSpec.KEY_HEADPHONE_TARGET, st.activeHeadphoneTarget.name)
+                .putBoolean(AcousticSpec.KEY_BED_PLACEMENT, st.isBedPlacement)
+                .putBoolean(AcousticSpec.KEY_VOICE_LOCK, st.isVoiceLockEnabled)
+                .putBoolean(AcousticSpec.KEY_NEIGHBOR_SMOOTH, st.isNeighborSmoothEnabled)
+                .putFloat(AcousticSpec.KEY_LR_BALANCE, st.lrBalanceDb)
+                .putBoolean(AcousticSpec.KEY_AUTO_SWITCH, st.isAutoSwitchEnabled)
+                .putString(AcousticSpec.KEY_BANDS_JSON, bandsArr.toString())
+                .putString(AcousticSpec.KEY_MBC_OVERRIDES_JSON, mbcObj.toString())
+                .putString(AcousticSpec.KEY_PROFILES_JSON, profArr.toString())
+                .apply()
+        } catch (_: Throwable) {
         }
     }
 
@@ -517,108 +627,225 @@ object DspStateRepository {
         val appCtx = context.applicationContext
         appContext = appCtx
         if (!initialized) {
-            val prefs = appCtx.getSharedPreferences(AcousticSpec.PREFS_NAME, Context.MODE_PRIVATE)
-            val savedSchema = prefs.getInt(AcousticSpec.KEY_SCHEMA_VERSION, 1)
-
-            val hasCustom = prefs.getBoolean(AcousticSpec.KEY_CUSTOM_AUTOEQ_HAS_DATA, false)
-            val customPreamp = prefs.getFloat(AcousticSpec.KEY_CUSTOM_AUTOEQ_PREAMP, -3.5f)
-            val customBands = List(10) { idx ->
-                prefs.getFloat("${AcousticSpec.KEY_CUSTOM_AUTOEQ_BAND_PREFIX}$idx", 0f)
-                    .coerceIn(-10f, 10f)
-            }
-            val hpName = prefs.getString(
-                AcousticSpec.KEY_HEADPHONE_TARGET,
-                HeadphoneTarget.HARMAN_OE_2018.name
-            )
-            val hpTarget = HeadphoneTarget.entries.firstOrNull { it.name == hpName }
-                ?: HeadphoneTarget.HARMAN_OE_2018
-
-            if (savedSchema < AcousticSpec.CURRENT_SCHEMA_VERSION) {
-                val defaultPreset = SoundPreset.SONG_CLEAR
-                val defaultBands = defaultPreset.eqGains.toList()
-                _state.update {
-                    it.copy(
-                        isMasterEnabled = true,
-                        activePreset = defaultPreset,
-                        activeHeadphoneTarget = hpTarget,
-                        liveBands = defaultBands,
-                        effectivePreGainDb = computeSafePreGainDb(defaultPreset.preGainDb, defaultBands),
-                        customAutoEqPreampDb = customPreamp,
-                        customAutoEqBands = customBands,
-                        hasCustomAutoEq = hasCustom
-                    )
-                }
-                scheduleThrottledPersistAndApply(immediate = true)
-            } else {
+            try {
+                val prefs = appCtx.getSharedPreferences(AcousticSpec.PREFS_NAME, Context.MODE_PRIVATE)
                 val enabled = prefs.getBoolean(AcousticSpec.KEY_MASTER_ENABLED, true)
-                val presetName = prefs.getString(
-                    AcousticSpec.KEY_ACTIVE_PRESET,
-                    SoundPreset.SONG_CLEAR.name
-                )
-                val preset = SoundPreset.entries.firstOrNull { it.name == presetName }
-                    ?: SoundPreset.SONG_CLEAR
-                val fallbackBands = if (preset == SoundPreset.CUSTOM_AUTOEQ && hasCustom) {
-                    customBands
-                } else {
-                    preset.eqGains.toList()
-                }
-                val savedBands = List(10) { idx ->
-                    prefs.getFloat(
-                        "${AcousticSpec.KEY_EQ_BAND_PREFIX}$idx",
-                        fallbackBands[idx]
-                    ).coerceIn(-10f, 10f)
-                }
-                val basePre = if (preset == SoundPreset.CUSTOM_AUTOEQ && hasCustom) {
-                    customPreamp
-                } else {
-                    preset.preGainDb
-                }
-                _state.update {
-                    it.copy(
+                val presetName = prefs.getString(AcousticSpec.KEY_ACTIVE_PRESET, SoundPreset.SONG_CLEAR.name)
+                val preset = SoundPreset.entries.firstOrNull { it.name == presetName } ?: SoundPreset.SONG_CLEAR
+                val hpName = prefs.getString(AcousticSpec.KEY_HEADPHONE_TARGET, HeadphoneTarget.HARMAN_OE_2018.name)
+                val hp = HeadphoneTarget.entries.firstOrNull { it.name == hpName } ?: HeadphoneTarget.HARMAN_OE_2018
+                val bed = prefs.getBoolean(AcousticSpec.KEY_BED_PLACEMENT, false)
+                val voiceLock = prefs.getBoolean(AcousticSpec.KEY_VOICE_LOCK, false)
+                val smooth = prefs.getBoolean(AcousticSpec.KEY_NEIGHBOR_SMOOTH, true)
+                val lrBal = prefs.getFloat(AcousticSpec.KEY_LR_BALANCE, 0f).coerceIn(-6f, 6f)
+                val autoSw = prefs.getBoolean(AcousticSpec.KEY_AUTO_SWITCH, false)
+
+                val bandsJson = prefs.getString(AcousticSpec.KEY_BANDS_JSON, null)
+                val loadedBands = if (bandsJson != null) {
+                    try {
+                        val arr = JSONArray(bandsJson)
+                        if (arr.length() == AcousticSpec.BAND_COUNT) {
+                            List(AcousticSpec.BAND_COUNT) { idx -> arr.getDouble(idx).toFloat().coerceIn(-10f, 10f) }
+                        } else preset.eqGains20.toList()
+                    } catch (_: Throwable) {
+                        preset.eqGains20.toList()
+                    }
+                } else preset.eqGains20.toList()
+
+                val mbcJson = prefs.getString(AcousticSpec.KEY_MBC_OVERRIDES_JSON, null)
+                val loadedMbc = if (mbcJson != null) {
+                    try {
+                        val o = JSONObject(mbcJson)
+                        MbcConfigState(
+                            mbcActive = o.optBoolean("mbcActive", preset.mbcDefaults.mbcActive),
+                            thresholdDb = o.optDouble("thresholdDb", preset.mbcDefaults.thresholdDb.toDouble()).toFloat(),
+                            band0Ratio = o.optDouble("b0", preset.mbcDefaults.band0Ratio.toDouble()).toFloat(),
+                            band1Ratio = o.optDouble("b1", preset.mbcDefaults.band1Ratio.toDouble()).toFloat(),
+                            band2Ratio = o.optDouble("b2", preset.mbcDefaults.band2Ratio.toDouble()).toFloat(),
+                            vocalLiftDb = o.optDouble("vLift", preset.mbcDefaults.vocalLiftDb.toDouble()).toFloat(),
+                            foleyLiftDb = o.optDouble("fLift", preset.mbcDefaults.foleyLiftDb.toDouble()).toFloat(),
+                            attackMs = o.optDouble("att", preset.mbcDefaults.attackMs.toDouble()).toFloat(),
+                            releaseMs = o.optDouble("rel", preset.mbcDefaults.releaseMs.toDouble()).toFloat(),
+                            limiterCeilingDb = o.optDouble("limC", preset.mbcDefaults.limiterCeilingDb.toDouble()).toFloat(),
+                            limiterAttackMs = o.optDouble("limA", preset.mbcDefaults.limiterAttackMs.toDouble()).toFloat()
+                        )
+                    } catch (_: Throwable) {
+                        preset.mbcDefaults
+                    }
+                } else preset.mbcDefaults
+
+                val profilesJson = prefs.getString(AcousticSpec.KEY_PROFILES_JSON, null)
+                val loadedProfiles = parseProfilesJson(profilesJson)
+
+                _state.update { base ->
+                    val next = base.copy(
                         isMasterEnabled = enabled,
                         activePreset = preset,
-                        activeHeadphoneTarget = hpTarget,
-                        liveBands = savedBands,
-                        effectivePreGainDb = computeSafePreGainDb(basePre, savedBands),
-                        customAutoEqPreampDb = customPreamp,
-                        customAutoEqBands = customBands,
-                        hasCustomAutoEq = hasCustom
+                        activeHeadphoneTarget = hp,
+                        liveBands = loadedBands,
+                        mbc = loadedMbc,
+                        isBedPlacement = bed,
+                        isVoiceLockEnabled = voiceLock,
+                        isNeighborSmoothEnabled = smooth,
+                        lrBalanceDb = lrBal,
+                        isAutoSwitchEnabled = autoSw,
+                        savedProfiles = loadedProfiles
                     )
+                    next.copy(effectivePreGainDb = computeSafePreGainDb(next))
                 }
+            } catch (_: Throwable) {
             }
             initialized = true
         }
         refreshEnvironmentFlags(appCtx)
     }
 
-    fun refreshEnvironmentFlags(context: Context) {
-        val appCtx = context.applicationContext
-        val dumpGranted = ContextCompat.checkSelfPermission(
-            appCtx,
-            Manifest.permission.DUMP
-        ) == PackageManager.PERMISSION_GRANTED
-
-        val audioManager = appCtx.getSystemService(Context.AUDIO_SERVICE) as? AudioManager
-        val headphones = audioManager?.let { detectExternalHeadphones(it) } ?: false
-        val spatialLabel = audioManager?.let { detectSpatializerStatus(it) } ?: "DOLBY READY"
-
-        _state.update { current ->
-            val basePre = currentBasePreGain(current, headphones)
-            current.copy(
-                isDumpPermissionGranted = dumpGranted,
-                isHeadphoneConnected = headphones,
-                spatializerStatus = spatialLabel,
-                effectivePreGainDb = computeSafePreGainDb(basePre, current.liveBands)
-            )
+    private fun parseProfilesJson(raw: String?): List<SavedLabProfile> {
+        if (raw.isNullOrBlank()) return emptyList()
+        return try {
+            val arr = JSONArray(raw)
+            val list = mutableListOf<SavedLabProfile>()
+            for (i in 0 until arr.length()) {
+                val o = arr.getJSONObject(i)
+                val bArr = o.getJSONArray("bands")
+                if (bArr.length() == AcousticSpec.BAND_COUNT) {
+                    val bands = List(AcousticSpec.BAND_COUNT) { idx ->
+                        bArr.getDouble(idx).toFloat().coerceIn(-10f, 10f)
+                    }
+                    list.add(
+                        SavedLabProfile(
+                            name = o.optString("name", "Profile ${i + 1}"),
+                            preampDb = o.optDouble("preampDb", -3.5).toFloat(),
+                            bands20 = bands,
+                            mbc = MbcConfigState(
+                                mbcActive = o.optBoolean("mbcActive", false),
+                                thresholdDb = o.optDouble("thresholdDb", -22.0).toFloat(),
+                                band0Ratio = o.optDouble("b0", 2.0).toFloat(),
+                                band1Ratio = o.optDouble("b1", 2.0).toFloat(),
+                                band2Ratio = o.optDouble("b2", 2.0).toFloat(),
+                                vocalLiftDb = o.optDouble("vLift", 0.0).toFloat(),
+                                foleyLiftDb = o.optDouble("fLift", 0.0).toFloat(),
+                                limiterCeilingDb = o.optDouble("limC", -1.5).toFloat()
+                            )
+                        )
+                    )
+                }
+            }
+            list
+        } catch (_: Throwable) {
+            emptyList()
         }
     }
 
-    private fun currentBasePreGain(st: DspUiState, isHeadphones: Boolean): Float {
-        return when {
-            st.activePreset == SoundPreset.CUSTOM_AUTOEQ && st.hasCustomAutoEq -> st.customAutoEqPreampDb
-            isHeadphones -> st.activeHeadphoneTarget.preGainDb
-            else -> st.activePreset.preGainDb
+    fun exportCurrentProfileToJson(): String {
+        val st = _state.value
+        return JSONObject().apply {
+            put("name", st.activeCustomProfileName ?: st.activePreset.title)
+            put("preampDb", st.effectivePreGainDb.toDouble())
+            put("bands", JSONArray().apply { st.liveBands.forEach { put(it.toDouble()) } })
+            put("mbcActive", st.mbc.mbcActive)
+            put("thresholdDb", st.mbc.thresholdDb.toDouble())
+            put("b0", st.mbc.band0Ratio.toDouble())
+            put("b1", st.mbc.band1Ratio.toDouble())
+            put("b2", st.mbc.band2Ratio.toDouble())
+            put("vLift", st.mbc.vocalLiftDb.toDouble())
+            put("fLift", st.mbc.foleyLiftDb.toDouble())
+            put("limC", st.mbc.limiterCeilingDb.toDouble())
+        }.toString(2)
+    }
+
+    fun importProfileFromJson(context: Context, jsonText: String): Boolean {
+        return try {
+            val o = JSONObject(jsonText.trim())
+            val bArr = o.getJSONArray("bands")
+            if (bArr.length() != AcousticSpec.BAND_COUNT) return false
+            val bands = List(AcousticSpec.BAND_COUNT) { i -> bArr.getDouble(i).toFloat().coerceIn(-10f, 10f) }
+            val profile = SavedLabProfile(
+                name = o.optString("name", "Imported JSON"),
+                preampDb = o.optDouble("preampDb", -3.5).toFloat(),
+                bands20 = bands,
+                mbc = MbcConfigState(
+                    mbcActive = o.optBoolean("mbcActive", false),
+                    thresholdDb = o.optDouble("thresholdDb", -22.0).toFloat(),
+                    band0Ratio = o.optDouble("b0", 2.0).toFloat(),
+                    band1Ratio = o.optDouble("b1", 2.0).toFloat(),
+                    band2Ratio = o.optDouble("b2", 2.0).toFloat(),
+                    vocalLiftDb = o.optDouble("vLift", 0.0).toFloat(),
+                    foleyLiftDb = o.optDouble("fLift", 0.0).toFloat(),
+                    limiterCeilingDb = o.optDouble("limC", -1.5).toFloat()
+                )
+            )
+            saveAndApplyProfile(context, profile)
+            true
+        } catch (_: Throwable) {
+            false
         }
+    }
+
+    fun saveAndApplyProfile(context: Context, profile: SavedLabProfile) {
+        appContext = context.applicationContext
+        val updated = _state.value.savedProfiles
+            .filterNot { it.name.equals(profile.name, ignoreCase = true) }
+            .toMutableList()
+            .apply {
+                add(0, profile)
+                while (size > 6) removeAt(lastIndex)
+            }
+        _state.update {
+            val next = it.copy(
+                savedProfiles = updated,
+                activeCustomProfileName = profile.name,
+                mbc = profile.mbc
+            )
+            next.copy(effectivePreGainDb = computeSafePreGainDb(next))
+        }
+        morphToTargetBands(profile.bands20)
+        requestTileRefresh(context.applicationContext)
+    }
+
+    fun deleteProfile(context: Context, name: String) {
+        appContext = context.applicationContext
+        _state.update { st ->
+            st.copy(
+                savedProfiles = st.savedProfiles.filterNot { it.name == name },
+                activeCustomProfileName = if (st.activeCustomProfileName == name) null else st.activeCustomProfileName
+            )
+        }
+        scheduleThrottledApplyAndSave(immediate = true)
+    }
+
+    fun refreshEnvironmentFlags(context: Context) {
+        val appCtx = context.applicationContext
+        val dumpGranted = ContextCompat.checkSelfPermission(
+            appCtx, Manifest.permission.DUMP
+        ) == PackageManager.PERMISSION_GRANTED
+        val audioManager = appCtx.getSystemService(Context.AUDIO_SERVICE) as? AudioManager
+        val headphones = audioManager?.let { detectExternalHeadphones(it) } ?: false
+        val spatialLabel = audioManager?.let { detectSpatializerStatus(it) } ?: "DOLBY READY"
+        val revLand = detectReverseLandscape(context)
+
+        _state.update { current ->
+            val next = current.copy(
+                isDumpPermissionGranted = dumpGranted,
+                isHeadphoneConnected = headphones,
+                spatializerStatus = spatialLabel,
+                isReverseLandscape = revLand
+            )
+            next.copy(effectivePreGainDb = computeSafePreGainDb(next))
+        }
+    }
+
+    fun detectReverseLandscape(context: Context): Boolean {
+        val rot = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            try { context.display?.rotation } catch (_: Throwable) { null }
+        } else null
+        val finalRot = rot ?: try {
+            @Suppress("DEPRECATION")
+            (context.getSystemService(Context.WINDOW_SERVICE) as? WindowManager)?.defaultDisplay?.rotation
+        } catch (_: Throwable) {
+            Surface.ROTATION_0
+        } ?: Surface.ROTATION_0
+        return finalRot == Surface.ROTATION_270
     }
 
     fun detectExternalHeadphones(audioManager: AudioManager): Boolean {
@@ -638,136 +865,246 @@ object DspStateRepository {
     fun detectSpatializerStatus(audioManager: AudioManager): String {
         return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S_V2) {
             try {
-                val spatializer = audioManager.spatializer
+                val sp = audioManager.spatializer
                 when {
-                    spatializer.isAvailable && spatializer.isEnabled -> "SPATIALIZER + DOLBY"
-                    spatializer.isAvailable -> "DOLBY ATMOS READY"
+                    sp.isAvailable && sp.isEnabled -> "SPATIALIZER + DOLBY"
+                    sp.isAvailable -> "DOLBY ATMOS READY"
                     else -> "ONE UI DOLBY READY"
                 }
-            } catch (_: Exception) {
+            } catch (_: Throwable) {
                 "ONE UI DOLBY READY"
             }
-        } else {
-            "ONE UI DOLBY READY"
-        }
+        } else "ONE UI DOLBY READY"
     }
 
-    fun setMasterEnabled(context: Context, enabled: Boolean) {
+    // 250ms Silky Morphing (5 steps x 45ms on background executor) to prevent clicks/pops
+    private fun morphToTargetBands(targetBands: List<Float>) {
+        try {
+            activeMorphTask?.cancel(false)
+        } catch (_: Throwable) {
+        }
+        val startBands = _state.value.liveBands
+        var step = 0
+        activeMorphTask = scheduler.scheduleAtFixedRate({
+            step++
+            val fraction = (step.toFloat() / AcousticSpec.MORPH_STEPS).coerceIn(0f, 1f)
+            val interpolated = List(AcousticSpec.BAND_COUNT) { idx ->
+                val s = startBands.getOrElse(idx) { 0f }
+                val e = targetBands.getOrElse(idx) { 0f }
+                ((s + (e - s) * fraction) * 10f).roundToInt() / 10f
+            }
+            _state.update { cur ->
+                val next = cur.copy(liveBands = interpolated)
+                next.copy(effectivePreGainDb = computeSafePreGainDb(next))
+            }
+            dspExecutor.execute {
+                try {
+                    onApplyHardwareListener?.invoke()
+                } catch (_: Throwable) {
+                }
+                if (step >= AcousticSpec.MORPH_STEPS) {
+                    persistSnapshot()
+                }
+            }
+            if (step >= AcousticSpec.MORPH_STEPS) {
+                activeMorphTask?.cancel(false)
+            }
+        }, 0L, AcousticSpec.MORPH_STEP_MS, TimeUnit.MILLISECONDS)
+    }
+
+    fun selectPreset(context: Context, preset: SoundPreset, autoPkg: String? = null) {
         appContext = context.applicationContext
-        _state.update { it.copy(isMasterEnabled = enabled) }
-        scheduleThrottledPersistAndApply(immediate = true)
-        requestTileRefresh(context.applicationContext)
-    }
-
-    fun setAbBypassHeld(held: Boolean) {
-        if (_state.value.isAbBypassHeld == held) return
-        _state.update { it.copy(isAbBypassHeld = held) }
-        scheduleThrottledPersistAndApply(immediate = true)
-    }
-
-    fun selectPreset(context: Context, preset: SoundPreset) {
-        appContext = context.applicationContext
-        val current = _state.value
-        val bands = if (preset == SoundPreset.CUSTOM_AUTOEQ && current.hasCustomAutoEq) {
-            current.customAutoEqBands
-        } else {
-            preset.eqGains.toList()
-        }
-        val basePre = if (preset == SoundPreset.CUSTOM_AUTOEQ && current.hasCustomAutoEq) {
-            current.customAutoEqPreampDb
-        } else {
-            preset.preGainDb
-        }
-        _state.update {
-            it.copy(
+        _state.update { cur ->
+            val next = cur.copy(
                 activePreset = preset,
-                liveBands = bands,
-                effectivePreGainDb = computeSafePreGainDb(basePre, bands)
+                activeCustomProfileName = null,
+                mbc = preset.mbcDefaults,
+                lastAutoSwitchedPkg = autoPkg ?: cur.lastAutoSwitchedPkg
             )
+            next.copy(effectivePreGainDb = computeSafePreGainDb(next))
         }
-        scheduleThrottledPersistAndApply(immediate = true)
+        morphToTargetBands(preset.eqGains20.toList())
         requestTileRefresh(context.applicationContext)
     }
 
     fun selectHeadphoneTarget(context: Context, target: HeadphoneTarget) {
         appContext = context.applicationContext
-        val bands = target.eqGains.toList()
-        _state.update {
-            it.copy(
+        _state.update { cur ->
+            val next = cur.copy(
                 activeHeadphoneTarget = target,
-                liveBands = bands,
-                effectivePreGainDb = computeSafePreGainDb(target.preGainDb, bands)
+                activeCustomProfileName = null
             )
+            next.copy(effectivePreGainDb = computeSafePreGainDb(next))
         }
-        scheduleThrottledPersistAndApply(immediate = true)
+        morphToTargetBands(target.eqGains20.toList())
         requestTileRefresh(context.applicationContext)
     }
 
-    fun saveAndApplyCustomAutoEq(context: Context, parsed: ParsedAutoEqResult) {
+    fun setMasterEnabled(context: Context, enabled: Boolean) {
         appContext = context.applicationContext
-        val clampedBands = parsed.bands.map { it.coerceIn(-10f, 10f) }
-        _state.update {
-            it.copy(
-                activePreset = SoundPreset.CUSTOM_AUTOEQ,
-                liveBands = clampedBands,
-                customAutoEqPreampDb = parsed.preampDb,
-                customAutoEqBands = clampedBands,
-                hasCustomAutoEq = true,
-                effectivePreGainDb = computeSafePreGainDb(parsed.preampDb, clampedBands)
-            )
-        }
-        scheduleThrottledPersistAndApply(immediate = true)
+        _state.update { it.copy(isMasterEnabled = enabled) }
+        scheduleThrottledApplyAndSave(immediate = true)
         requestTileRefresh(context.applicationContext)
     }
 
-    // Immediate main-thread state update for 90Hz zero-jank dragging + 30ms throttled IPC/prefs
-    fun updateBandGain(context: Context, bandIndex: Int, rawGainDb: Float) {
-        if (bandIndex !in 0..9) return
+    fun setAbFlatHeld(held: Boolean) {
+        if (_state.value.isAbFlatHeld == held) return
+        _state.update { it.copy(isAbFlatHeld = held) }
+        scheduleThrottledApplyAndSave(immediate = true)
+    }
+
+    fun setBedPlacement(context: Context, bedOn: Boolean) {
+        appContext = context.applicationContext
+        _state.update { cur ->
+            val next = cur.copy(isBedPlacement = bedOn)
+            next.copy(effectivePreGainDb = computeSafePreGainDb(next))
+        }
+        scheduleThrottledApplyAndSave(immediate = true)
+    }
+
+    fun setVoiceLock(context: Context, enabled: Boolean) {
+        appContext = context.applicationContext
+        _state.update { cur ->
+            val next = cur.copy(isVoiceLockEnabled = enabled)
+            next.copy(effectivePreGainDb = computeSafePreGainDb(next))
+        }
+        scheduleThrottledApplyAndSave(immediate = true)
+    }
+
+    fun setNeighborSmooth(context: Context, enabled: Boolean) {
+        appContext = context.applicationContext
+        _state.update { it.copy(isNeighborSmoothEnabled = enabled) }
+        scheduleThrottledApplyAndSave(immediate = false)
+    }
+
+    fun setLrBalance(context: Context, balanceDb: Float) {
+        appContext = context.applicationContext
+        val stepped = ((balanceDb.coerceIn(-6f, 6f)) * 2f).roundToInt() / 2f
+        _state.update { it.copy(lrBalanceDb = stepped) }
+        scheduleThrottledApplyAndSave(immediate = false)
+    }
+
+    fun setFftEnabled(enabled: Boolean) {
+        _state.update { it.copy(isFftEnabled = enabled) }
+        if (!enabled) clearFftBars()
+    }
+
+    fun setAutoSwitchEnabled(context: Context, enabled: Boolean) {
+        appContext = context.applicationContext
+        _state.update { it.copy(isAutoSwitchEnabled = enabled) }
+        scheduleThrottledApplyAndSave(immediate = true)
+    }
+
+    fun updateMbc(context: Context, transform: (MbcConfigState) -> MbcConfigState) {
+        appContext = context.applicationContext
+        _state.update { cur -> cur.copy(mbc = transform(cur.mbc)) }
+        scheduleThrottledApplyAndSave(immediate = false)
+    }
+
+    fun updateBandGain(context: Context, bandIndex: Int, rawGainDb: Float, applyNeighborSmooth: Boolean = false) {
+        if (bandIndex !in 0 until AcousticSpec.BAND_COUNT) return
         appContext = context.applicationContext
         val clamped = ((rawGainDb.coerceIn(-10f, 10f)) * 2f).roundToInt() / 2f
-        _state.update { current ->
-            val updatedBands = current.liveBands.toMutableList().apply {
-                this[bandIndex] = clamped
+        _state.update { cur ->
+            val updated = cur.liveBands.toMutableList()
+            val prevDelta = clamped - updated[bandIndex]
+            updated[bandIndex] = clamped
+            if (applyNeighborSmooth && cur.isNeighborSmoothEnabled) {
+                if (bandIndex > 0) {
+                    updated[bandIndex - 1] = (updated[bandIndex - 1] + prevDelta * 0.35f).coerceIn(-10f, 10f)
+                }
+                if (bandIndex < AcousticSpec.BAND_COUNT - 1) {
+                    updated[bandIndex + 1] = (updated[bandIndex + 1] + prevDelta * 0.35f).coerceIn(-10f, 10f)
+                }
             }
-            val basePre = currentBasePreGain(current, current.isHeadphoneConnected)
-            current.copy(
-                liveBands = updatedBands,
-                effectivePreGainDb = computeSafePreGainDb(basePre, updatedBands)
-            )
+            val next = cur.copy(liveBands = updated)
+            next.copy(effectivePreGainDb = computeSafePreGainDb(next))
         }
-        scheduleThrottledPersistAndApply(immediate = false)
+        scheduleThrottledApplyAndSave(immediate = false)
     }
 
     fun resetCurrentCurve(context: Context) {
-        val current = _state.value
-        if (current.isHeadphoneConnected && current.activePreset != SoundPreset.CUSTOM_AUTOEQ) {
-            selectHeadphoneTarget(context, current.activeHeadphoneTarget)
-        } else {
-            selectPreset(context, current.activePreset)
+        val cur = _state.value
+        val custom = cur.savedProfiles.firstOrNull { it.name == cur.activeCustomProfileName }
+        when {
+            custom != null -> saveAndApplyProfile(context, custom)
+            cur.isHeadphoneConnected -> selectHeadphoneTarget(context, cur.activeHeadphoneTarget)
+            else -> selectPreset(context, cur.activePreset)
         }
+    }
+
+    // Horror Sleep Timer: smooth 60-second fade down to -35dB -> KEYCODE_MEDIA_PAUSE -> restore gain
+    fun setSleepTimerMinutes(context: Context, minutes: Int) {
+        appContext = context.applicationContext
+        try {
+            activeSleepTask?.cancel(false)
+        } catch (_: Throwable) {
+        }
+        if (minutes <= 0) {
+            _state.update { it.copy(sleepTimerRemainingSec = 0, sleepFadeDb = 0f) }
+            scheduleThrottledApplyAndSave(immediate = true)
+            return
+        }
+
+        val totalSec = minutes * 60
+        _state.update { it.copy(sleepTimerRemainingSec = totalSec, sleepFadeDb = 0f) }
+
+        activeSleepTask = scheduler.scheduleAtFixedRate({
+            val curSec = _state.value.sleepTimerRemainingSec
+            if (curSec <= 1) {
+                activeSleepTask?.cancel(false)
+                // Dispatch media pause cleanly
+                try {
+                    val am = appContext?.getSystemService(Context.AUDIO_SERVICE) as? AudioManager
+                    am?.dispatchMediaKeyEvent(KeyEvent(KeyEvent.ACTION_DOWN, KeyEvent.KEYCODE_MEDIA_PAUSE))
+                    am?.dispatchMediaKeyEvent(KeyEvent(KeyEvent.ACTION_UP, KeyEvent.KEYCODE_MEDIA_PAUSE))
+                } catch (_: Throwable) {
+                }
+                // Restore normal gain after pause
+                _state.update { it.copy(sleepTimerRemainingSec = 0, sleepFadeDb = 0f) }
+                dspExecutor.execute {
+                    try {
+                        onApplyHardwareListener?.invoke()
+                    } catch (_: Throwable) {
+                    }
+                }
+            } else {
+                val nextSec = curSec - 1
+                val fadeDb = if (nextSec <= 60) {
+                    val progress = (60 - nextSec) / 60f
+                    -35.0f * progress
+                } else 0f
+                _state.update { it.copy(sleepTimerRemainingSec = nextSec, sleepFadeDb = fadeDb) }
+                if (fadeDb < 0f) {
+                    dspExecutor.execute {
+                        try {
+                            onApplyHardwareListener?.invoke()
+                        } catch (_: Throwable) {
+                        }
+                    }
+                }
+            }
+        }, 1L, 1L, TimeUnit.SECONDS)
     }
 
     fun updateHeadphoneRouting(isHeadphones: Boolean, spatialStatus: String) {
-        _state.update { current ->
-            val domainChanged = current.isHeadphoneConnected != isHeadphones
-            val nextBands = if (domainChanged && current.activePreset != SoundPreset.CUSTOM_AUTOEQ) {
-                if (isHeadphones) current.activeHeadphoneTarget.eqGains.toList()
-                else current.activePreset.eqGains.toList()
-            } else {
-                current.liveBands
-            }
-            val basePre = currentBasePreGain(current, isHeadphones)
-            current.copy(
+        _state.update { cur ->
+            val changed = cur.isHeadphoneConnected != isHeadphones
+            val nextBands = if (changed && cur.activeCustomProfileName == null) {
+                if (isHeadphones) cur.activeHeadphoneTarget.eqGains20.toList()
+                else cur.activePreset.eqGains20.toList()
+            } else cur.liveBands
+            val next = cur.copy(
                 isHeadphoneConnected = isHeadphones,
                 spatializerStatus = spatialStatus,
-                liveBands = nextBands,
-                effectivePreGainDb = computeSafePreGainDb(basePre, nextBands)
+                liveBands = nextBands
             )
+            next.copy(effectivePreGainDb = computeSafePreGainDb(next))
         }
     }
 
-    fun updateActiveSessionCount(count: Int) {
-        _state.update { it.copy(activeSessionCount = count) }
+    fun updateSessionTelemetry(count: Int, primarySessionId: Int) {
+        _state.update { it.copy(activeSessionCount = count, primaryActiveSessionId = primarySessionId) }
     }
 
     private fun requestTileRefresh(context: Context) {
@@ -782,7 +1119,7 @@ object DspStateRepository {
 }
 
 // ============================================================================
-// 3. CRASH-SHIELDED DUAL-DOMAIN DYNAMICSPROCESSING ENGINE
+// 3. CRASH-SHIELDED 20-BAND DYNAMICSPROCESSING ENGINE (ZERO-MUTE MBC + L/R)
 // ============================================================================
 
 class ProAcousticDspManager(private val context: Context) {
@@ -833,7 +1170,7 @@ class ProAcousticDspManager(private val context: Context) {
             }
             iterator.remove()
         }
-        DspStateRepository.updateActiveSessionCount(0)
+        DspStateRepository.updateSessionTelemetry(0, 0)
     }
 
     private fun onOutputRoutingChanged() {
@@ -852,9 +1189,7 @@ class ProAcousticDspManager(private val context: Context) {
         if (sessionId < 0) return
         val existing = sessions[sessionId]
         if (existing != null) {
-            if (!applyParametersToProcessor(existing.processor)) {
-                detachSession(sessionId)
-            }
+            if (!applyParametersToProcessor(existing.processor)) detachSession(sessionId)
             return
         }
 
@@ -863,22 +1198,18 @@ class ProAcousticDspManager(private val context: Context) {
                 DynamicsProcessing.VARIANT_FAVOR_FREQUENCY_RESOLUTION,
                 2,
                 true,
-                AcousticSpec.EQ_CUTOFFS_HZ.size,
+                AcousticSpec.BAND_COUNT,
                 true,
                 AcousticSpec.MBC_CUTOFFS_HZ.size,
                 true,
-                AcousticSpec.EQ_CUTOFFS_HZ.size,
+                AcousticSpec.BAND_COUNT,
                 true
             ).build()
 
             val processor = DynamicsProcessing(0, sessionId, config)
             if (applyParametersToProcessor(processor)) {
-                sessions[sessionId] = AttachedSession(
-                    sessionId = sessionId,
-                    processor = processor,
-                    fromDumpScanner = fromDumpScanner
-                )
-                DspStateRepository.updateActiveSessionCount(sessions.size)
+                sessions[sessionId] = AttachedSession(sessionId, processor, fromDumpScanner)
+                publishSessionTelemetry()
             } else {
                 try {
                     processor.release()
@@ -897,7 +1228,7 @@ class ProAcousticDspManager(private val context: Context) {
             removed.processor.release()
         } catch (_: Throwable) {
         }
-        DspStateRepository.updateActiveSessionCount(sessions.size)
+        publishSessionTelemetry()
     }
 
     @Synchronized
@@ -913,81 +1244,103 @@ class ProAcousticDspManager(private val context: Context) {
 
     @Synchronized
     fun applyCurrentParametersToAllSessions() {
-        val deadSessions = mutableListOf<Int>()
+        val dead = mutableListOf<Int>()
         for ((sessionId, attached) in sessions) {
-            if (!applyParametersToProcessor(attached.processor)) {
-                deadSessions.add(sessionId)
-            }
+            if (!applyParametersToProcessor(attached.processor)) dead.add(sessionId)
         }
-        for (id in deadSessions) detachSession(id)
+        for (id in dead) detachSession(id)
+    }
+
+    private fun publishSessionTelemetry() {
+        val primary = sessions.keys.firstOrNull { it > 0 } ?: 0
+        DspStateRepository.updateSessionTelemetry(sessions.size, primary)
     }
 
     private fun applyParametersToProcessor(dp: DynamicsProcessing): Boolean {
-        val uiState = DspStateRepository.state.value
-        val preset = uiState.activePreset
-        val liveBands = uiState.liveBands
-        val dspActiveNow = uiState.isMasterEnabled && !uiState.isAbBypassHeld
+        val st = DspStateRepository.state.value
+        val dspActive = st.isMasterEnabled && !st.isAbFlatHeld
 
-        val basePre = when {
-            preset == SoundPreset.CUSTOM_AUTOEQ && uiState.hasCustomAutoEq -> uiState.customAutoEqPreampDb
-            isExternalHeadphoneConnected -> uiState.activeHeadphoneTarget.preGainDb
-            else -> preset.preGainDb
-        }
-        val safePreGainDb = DspStateRepository.computeSafePreGainDb(basePre, liveBands)
+        val safePreGainDb = DspStateRepository.computeSafePreGainDb(st)
+        val effBands = DspStateRepository.computeEffectivePostEqBands(st)
+
+        // Reverse-landscape 180-deg auto-flip L/R Balance (pure attenuation, never clips)
+        val effectiveBalance = if (st.isReverseLandscape) -st.lrBalanceDb else st.lrBalanceDb
+        val leftGain = (safePreGainDb + st.sleepFadeDb - effectiveBalance.coerceAtLeast(0f))
+        val rightGain = (safePreGainDb + st.sleepFadeDb + effectiveBalance.coerceAtMost(0f))
 
         return try {
-            // 1. Always-negative Dolby Atmos Pre-Gain Headroom (<= -1.5 dB)
-            dp.setInputGainAllChannelsTo(safePreGainDb)
+            // 1. Exact Android SDK per-channel input gain signature: setInputGainbyChannel
+            dp.setInputGainbyChannel(0, leftGain)
+            dp.setInputGainbyChannel(1, rightGain)
 
-            // 2. Dual-Domain Pre-EQ:
-            //    Domain A (Quad Speakers): -2.5dB @ 44Hz, -1.5dB @ 88Hz
-            //    Domain B (Headphones): 0.0dB flat (disabled)
-            val preEqEnabled = !isExternalHeadphoneConnected
-            val preEq = DynamicsProcessing.Eq(true, preEqEnabled, AcousticSpec.EQ_CUTOFFS_HZ.size)
-            for (i in AcousticSpec.EQ_CUTOFFS_HZ.indices) {
-                val preGain = when {
-                    !preEqEnabled -> 0.0f
-                    i == 0 -> AcousticSpec.SPEAKER_SHIELD_BAND0_DB
-                    i == 1 -> AcousticSpec.SPEAKER_SHIELD_BAND1_DB
-                    else -> 0.0f
+            // 2. 20-Band Pre-EQ (Speaker Sub-Bass Shield + Bed/Pillow Flat Compensation)
+            val preEq = DynamicsProcessing.Eq(true, true, AcousticSpec.BAND_COUNT)
+            for (i in 0 until AcousticSpec.BAND_COUNT) {
+                val gain = if (isExternalHeadphoneConnected) {
+                    0.0f
+                } else {
+                    var g = when (i) {
+                        0 -> AcousticSpec.SHIELD_BAND0_DB
+                        1 -> AcousticSpec.SHIELD_BAND1_DB
+                        2 -> AcousticSpec.SHIELD_BAND2_DB
+                        else -> 0.0f
+                    }
+                    if (st.isBedPlacement) {
+                        if (i in 6..8) g += AcousticSpec.BED_MUD_CUT_DB
+                        if (i in 16..17) g += AcousticSpec.BED_AIR_LIFT_DB
+                    }
+                    g
                 }
-                preEq.setBand(
-                    i,
-                    DynamicsProcessing.EqBand(preEqEnabled, AcousticSpec.EQ_CUTOFFS_HZ[i], preGain)
-                )
+                preEq.setBand(i, DynamicsProcessing.EqBand(true, AcousticSpec.EQ_CUTOFFS_HZ[i], gain))
             }
             dp.setPreEqAllChannelsTo(preEq)
 
-            // 3. Split 3-Band MBC (200Hz, 4000Hz, 20000Hz)
-            val mbc = DynamicsProcessing.Mbc(true, preset.mbcEnabled, AcousticSpec.MBC_CUTOFFS_HZ.size)
-            val ratios = floatArrayOf(preset.mbcBand0Ratio, preset.mbcBand1Ratio, preset.mbcBand2Ratio)
-            val postGains = floatArrayOf(0.0f, preset.mbcVocalGainDb, preset.mbcFoleyGainDb)
+            // 3. CRITICAL AOSP MBC MUTE BUG FIX:
+            //    Always pass enabled = true to Mbc and MbcBand!
+            //    When bypassed, apply transparent 1:1 neutral parameters (ratio=1.0f, threshold=0.0f, postGain=0.0f).
+            val mbcCfg = st.mbc
+            val mbc = DynamicsProcessing.Mbc(true, true, AcousticSpec.MBC_CUTOFFS_HZ.size)
+            val ratios = floatArrayOf(mbcCfg.band0Ratio, mbcCfg.band1Ratio, mbcCfg.band2Ratio)
+            val postGains = floatArrayOf(0.0f, mbcCfg.vocalLiftDb, mbcCfg.foleyLiftDb)
             for (b in AcousticSpec.MBC_CUTOFFS_HZ.indices) {
-                val band = DynamicsProcessing.MbcBand(
-                    preset.mbcEnabled,
-                    AcousticSpec.MBC_CUTOFFS_HZ[b],
-                    preset.mbcAttackMs,
-                    preset.mbcReleaseMs,
-                    ratios[b],
-                    preset.mbcThresholdDb,
-                    AcousticSpec.MBC_SOFT_KNEE_DB,
-                    -90.0f,
-                    1.0f,
-                    0.0f,
-                    postGains[b]
-                )
+                val band = if (mbcCfg.mbcActive) {
+                    DynamicsProcessing.MbcBand(
+                        true,
+                        AcousticSpec.MBC_CUTOFFS_HZ[b],
+                        mbcCfg.attackMs,
+                        mbcCfg.releaseMs,
+                        ratios[b].coerceAtLeast(1.0f),
+                        mbcCfg.thresholdDb.coerceAtMost(0.0f),
+                        AcousticSpec.MBC_SOFT_KNEE_DB,
+                        -90.0f,
+                        1.0f,
+                        0.0f,
+                        postGains[b]
+                    )
+                } else {
+                    DynamicsProcessing.MbcBand(
+                        true,
+                        AcousticSpec.MBC_CUTOFFS_HZ[b],
+                        mbcCfg.attackMs,
+                        mbcCfg.releaseMs,
+                        1.0f,
+                        0.0f,
+                        0.0f,
+                        -90.0f,
+                        1.0f,
+                        0.0f,
+                        0.0f
+                    )
+                }
                 mbc.setBand(b, band)
             }
             dp.setMbcAllChannelsTo(mbc)
 
-            // 4. 10-Band Contiguous Post-EQ
-            val postEq = DynamicsProcessing.Eq(true, true, AcousticSpec.EQ_CUTOFFS_HZ.size)
-            for (i in AcousticSpec.EQ_CUTOFFS_HZ.indices) {
-                val gain = liveBands.getOrElse(i) { 0f }.coerceIn(-10f, 10f)
-                postEq.setBand(
-                    i,
-                    DynamicsProcessing.EqBand(true, AcousticSpec.EQ_CUTOFFS_HZ[i], gain)
-                )
+            // 4. 20-Band Contiguous Post-EQ
+            val postEq = DynamicsProcessing.Eq(true, true, AcousticSpec.BAND_COUNT)
+            for (i in 0 until AcousticSpec.BAND_COUNT) {
+                val gain = effBands.getOrElse(i) { 0f }.coerceIn(-10f, 10f)
+                postEq.setBand(i, DynamicsProcessing.EqBand(true, AcousticSpec.EQ_CUTOFFS_HZ[i], gain))
             }
             dp.setPostEqAllChannelsTo(postEq)
 
@@ -996,15 +1349,15 @@ class ProAcousticDspManager(private val context: Context) {
                 true,
                 true,
                 AcousticSpec.LIMITER_LINK_GROUP,
-                preset.limiterAttackMs,
+                mbcCfg.limiterAttackMs,
                 AcousticSpec.LIMITER_RELEASE_MS,
                 AcousticSpec.LIMITER_RATIO,
-                preset.limiterThresholdDb,
+                mbcCfg.limiterCeilingDb,
                 AcousticSpec.LIMITER_POST_GAIN_DB
             )
             dp.setLimiterAllChannelsTo(limiter)
 
-            dp.enabled = dspActiveNow
+            dp.enabled = dspActive
             true
         } catch (_: Throwable) {
             false
@@ -1013,7 +1366,7 @@ class ProAcousticDspManager(private val context: Context) {
 }
 
 // ============================================================================
-// 4. ONE UI CRASH-SHIELDED FOREGROUND SERVICE & 2000ms DEBOUNCED DUMP SCANNER
+// 4. FOREGROUND SERVICE, DUAL-TIER SESSION HUNTER & NOTIFICATION LISTENER
 // ============================================================================
 
 class DspForegroundService : Service() {
@@ -1037,7 +1390,7 @@ class DspForegroundService : Service() {
                     action = ACTION_START
                 }
                 ContextCompat.startForegroundService(context, intent)
-            } catch (_: Exception) {
+            } catch (_: Throwable) {
             }
         }
     }
@@ -1083,7 +1436,7 @@ class DspForegroundService : Service() {
         dspManager = ProAcousticDspManager(this)
         dspManager.start()
 
-        DspStateRepository.setOnBackgroundApplyListener {
+        DspStateRepository.setOnApplyHardwareListener {
             dspManager.applyCurrentParametersToAllSessions()
             updateNotification()
         }
@@ -1102,12 +1455,12 @@ class DspForegroundService : Service() {
                 @Suppress("UnspecifiedRegisterReceiverFlag")
                 registerReceiver(sessionBroadcastReceiver, filter)
             }
-        } catch (_: Exception) {
+        } catch (_: Throwable) {
         }
 
         try {
             audioManager.registerAudioPlaybackCallback(playbackCallback, null)
-        } catch (_: Exception) {
+        } catch (_: Throwable) {
         }
         triggerSessionHunt()
     }
@@ -1116,12 +1469,11 @@ class DspForegroundService : Service() {
         DspStateRepository.refreshEnvironmentFlags(this)
         when (intent?.action) {
             ACTION_TOGGLE_MASTER -> {
-                val nextEnabled = !DspStateRepository.state.value.isMasterEnabled
-                DspStateRepository.setMasterEnabled(this, nextEnabled)
+                val next = !DspStateRepository.state.value.isMasterEnabled
+                DspStateRepository.setMasterEnabled(this, next)
             }
             ACTION_NEXT_PRESET -> {
-                val nextPreset = DspStateRepository.state.value.activePreset.next()
-                DspStateRepository.selectPreset(this, nextPreset)
+                DspStateRepository.selectPreset(this, DspStateRepository.state.value.activePreset.next())
             }
         }
         dumpExecutor.execute {
@@ -1133,19 +1485,10 @@ class DspForegroundService : Service() {
     }
 
     override fun onDestroy() {
-        DspStateRepository.setOnBackgroundApplyListener(null)
-        try {
-            unregisterReceiver(sessionBroadcastReceiver)
-        } catch (_: Exception) {
-        }
-        try {
-            audioManager.unregisterAudioPlaybackCallback(playbackCallback)
-        } catch (_: Exception) {
-        }
-        try {
-            dumpExecutor.shutdownNow()
-        } catch (_: Exception) {
-        }
+        DspStateRepository.setOnApplyHardwareListener(null)
+        try { unregisterReceiver(sessionBroadcastReceiver) } catch (_: Throwable) {}
+        try { audioManager.unregisterAudioPlaybackCallback(playbackCallback) } catch (_: Throwable) {}
+        try { dumpExecutor.shutdownNow() } catch (_: Throwable) {}
         dspManager.stopAndReleaseAll()
         super.onDestroy()
     }
@@ -1162,14 +1505,12 @@ class DspForegroundService : Service() {
 
             try {
                 dumpExecutor.execute {
-                    val discoveredIds = scanAudioFlingerSessions()
-                    dspManager.reconcileDumpSessions(discoveredIds)
-                    if (discoveredIds.isEmpty()) {
-                        dspManager.attachSession(0, fromDumpScanner = false)
-                    }
+                    val discovered = scanAudioFlingerSessions()
+                    dspManager.reconcileDumpSessions(discovered)
+                    if (discovered.isEmpty()) dspManager.attachSession(0, fromDumpScanner = false)
                     updateNotification()
                 }
-            } catch (_: Exception) {
+            } catch (_: Throwable) {
             }
         } else {
             try {
@@ -1177,7 +1518,7 @@ class DspForegroundService : Service() {
                     dspManager.attachSession(0, fromDumpScanner = false)
                     updateNotification()
                 }
-            } catch (_: Exception) {
+            } catch (_: Throwable) {
             }
         }
     }
@@ -1191,8 +1532,7 @@ class DspForegroundService : Service() {
                 var line: String?
                 while (reader.readLine().also { line = it } != null) {
                     val currentLine = line ?: continue
-                    val matches = SESSION_REGEX.findAll(currentLine)
-                    for (match in matches) {
+                    for (match in SESSION_REGEX.findAll(currentLine)) {
                         val id = match.groupValues.getOrNull(1)?.toIntOrNull()
                         if (id != null && id > 0) found.add(id)
                     }
@@ -1201,10 +1541,7 @@ class DspForegroundService : Service() {
             process.waitFor()
         } catch (_: Throwable) {
         } finally {
-            try {
-                process?.destroy()
-            } catch (_: Throwable) {
-            }
+            try { process?.destroy() } catch (_: Throwable) {}
         }
         return found
     }
@@ -1213,15 +1550,13 @@ class DspForegroundService : Service() {
         try {
             val manager = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
             val channel = NotificationChannel(
-                CHANNEL_ID,
-                "QuadAtmos DSP Engine",
-                NotificationManager.IMPORTANCE_LOW
+                CHANNEL_ID, "QuadAtmos DSP Engine", NotificationManager.IMPORTANCE_LOW
             ).apply {
-                description = "Persistent audio DSP engine alongside One UI Dolby Atmos"
+                description = "Persistent 20-band audio DSP alongside One UI Dolby Atmos"
                 setShowBadge(false)
             }
             manager.createNotificationChannel(channel)
-        } catch (_: Exception) {
+        } catch (_: Throwable) {
         }
     }
 
@@ -1229,11 +1564,7 @@ class DspForegroundService : Service() {
         try {
             val notification = buildNotification()
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-                startForeground(
-                    NOTIFICATION_ID,
-                    notification,
-                    ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PLAYBACK
-                )
+                startForeground(NOTIFICATION_ID, notification, ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PLAYBACK)
             } else {
                 startForeground(NOTIFICATION_ID, notification)
             }
@@ -1245,55 +1576,102 @@ class DspForegroundService : Service() {
         try {
             val manager = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
             manager.notify(NOTIFICATION_ID, buildNotification())
-        } catch (_: Exception) {
+        } catch (_: Throwable) {
         }
     }
 
     private fun buildNotification(): Notification {
         val ui = DspStateRepository.state.value
         val openIntent = PendingIntent.getActivity(
-            this,
-            0,
-            Intent(this, MainActivity::class.java),
+            this, 0, Intent(this, MainActivity::class.java),
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
         )
         val toggleIntent = PendingIntent.getService(
-            this,
-            1,
-            Intent(this, DspForegroundService::class.java).apply { action = ACTION_TOGGLE_MASTER },
+            this, 1, Intent(this, DspForegroundService::class.java).apply { action = ACTION_TOGGLE_MASTER },
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
         )
-        val nextPresetIntent = PendingIntent.getService(
-            this,
-            2,
-            Intent(this, DspForegroundService::class.java).apply { action = ACTION_NEXT_PRESET },
+        val nextIntent = PendingIntent.getService(
+            this, 2, Intent(this, DspForegroundService::class.java).apply { action = ACTION_NEXT_PRESET },
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
         )
 
-        val statusText = if (ui.isMasterEnabled) "ACTIVE" else "BYPASSED"
-        val domainText = if (ui.isHeadphoneConnected) {
-            ui.activeHeadphoneTarget.title
-        } else {
-            ui.activePreset.title
-        }
-        val contentText = "$domainText • ${ui.activeSessionCount} session(s)"
+        val status = if (ui.isMasterEnabled) "ACTIVE" else "BYPASSED"
+        val mode = ui.activeCustomProfileName
+            ?: if (ui.isHeadphoneConnected) ui.activeHeadphoneTarget.title else ui.activePreset.title
+        val sleepSuffix = if (ui.sleepTimerRemainingSec > 0) " • Sleep ${ui.sleepTimerRemainingSec / 60}m" else ""
 
         return NotificationCompat.Builder(this, CHANNEL_ID)
             .setSmallIcon(android.R.drawable.ic_lock_silent_mode_off)
-            .setContentTitle("QuadAtmos v3.1 [$statusText]")
-            .setContentText(contentText)
+            .setContentTitle("QuadAtmos v4.2 [$status]")
+            .setContentText("$mode • ${ui.activeSessionCount} session(s)$sleepSuffix")
             .setContentIntent(openIntent)
             .setOngoing(true)
             .setSilent(true)
             .addAction(0, if (ui.isMasterEnabled) "Bypass" else "Enable", toggleIntent)
-            .addAction(0, "Next Preset", nextPresetIntent)
+            .addAction(0, "Next Preset", nextIntent)
             .build()
     }
 }
 
-// ============================================================================
-// 5. ONE UI QUICK SETTINGS TILE SERVICE
-// ============================================================================
+// Optional NotificationListenerService for zero-lag App & Night-Window Auto-Switching
+class QuadMediaAutoService : NotificationListenerService() {
+
+    private var mediaSessionManager: MediaSessionManager? = null
+
+    private val sessionsChangedListener = MediaSessionManager.OnActiveSessionsChangedListener { controllers ->
+        evaluateAutoSwitch(controllers)
+    }
+
+    override fun onListenerConnected() {
+        super.onListenerConnected()
+        DspStateRepository.init(this)
+        try {
+            mediaSessionManager = getSystemService(Context.MEDIA_SESSION_SERVICE) as? MediaSessionManager
+            val comp = ComponentName(this, QuadMediaAutoService::class.java)
+            mediaSessionManager?.addOnActiveSessionsChangedListener(sessionsChangedListener, comp)
+            evaluateAutoSwitch(mediaSessionManager?.getActiveSessions(comp))
+        } catch (_: Throwable) {
+        }
+    }
+
+    override fun onListenerDisconnected() {
+        try {
+            mediaSessionManager?.removeOnActiveSessionsChangedListener(sessionsChangedListener)
+        } catch (_: Throwable) {
+        }
+        super.onListenerDisconnected()
+    }
+
+    private fun evaluateAutoSwitch(controllers: List<MediaController>?) {
+        val st = DspStateRepository.state.value
+        if (!st.isAutoSwitchEnabled || st.isHeadphoneConnected) return
+        val pkg = controllers?.firstOrNull()?.packageName ?: return
+        if (pkg == packageName) return
+
+        val cal = Calendar.getInstance()
+        val minutesOfDay = cal.get(Calendar.HOUR_OF_DAY) * 60 + cal.get(Calendar.MINUTE)
+        val isNightWindow = minutesOfDay >= (22 * 60 + 30) || minutesOfDay <= (5 * 60 + 30)
+
+        val lower = pkg.lowercase(Locale.US)
+        val isStoryOrVideo = lower.contains("youtube") || lower.contains("pocket") ||
+            lower.contains("kuku") || lower.contains("audible") || lower.contains("vlc") ||
+            lower.contains("mxtech") || lower.contains("mirchi")
+        val isMusic = lower.contains("spotify") || lower.contains("music") ||
+            lower.contains("poweramp") || lower.contains("musicolet") || lower.contains("gaana") ||
+            lower.contains("jiosaavn") || lower.contains("wynk")
+
+        val desired = when {
+            isStoryOrVideo && isNightWindow -> SoundPreset.NIGHT_HORROR_SUSPENSE
+            isStoryOrVideo -> SoundPreset.SUNDAY_SUSPENSE
+            isMusic -> SoundPreset.SONG_CLEAR
+            else -> null
+        }
+
+        if (desired != null && desired != st.activePreset) {
+            DspStateRepository.selectPreset(this, desired, autoPkg = pkg)
+        }
+    }
+}
 
 class QuadAtmosTileService : TileService() {
 
@@ -1306,9 +1684,9 @@ class QuadAtmosTileService : TileService() {
     override fun onClick() {
         super.onClick()
         DspStateRepository.init(this)
-        val nextEnabled = !DspStateRepository.state.value.isMasterEnabled
-        DspStateRepository.setMasterEnabled(this, nextEnabled)
-        if (nextEnabled) DspForegroundService.start(this)
+        val next = !DspStateRepository.state.value.isMasterEnabled
+        DspStateRepository.setMasterEnabled(this, next)
+        if (next) DspForegroundService.start(this)
         syncTileUi()
     }
 
@@ -1319,26 +1697,99 @@ class QuadAtmosTileService : TileService() {
             tile.label = "QuadAtmos DSP"
             tile.subtitle = when {
                 !ui.isMasterEnabled -> "Bypassed"
+                ui.activeCustomProfileName != null -> ui.activeCustomProfileName
                 ui.isHeadphoneConnected -> ui.activeHeadphoneTarget.title
                 else -> ui.activePreset.title
             }
             tile.state = if (ui.isMasterEnabled) Tile.STATE_ACTIVE else Tile.STATE_INACTIVE
             tile.updateTile()
-        } catch (_: Exception) {
+        } catch (_: Throwable) {
         }
     }
 }
 
 // ============================================================================
-// 6. 90Hz LANDSCAPE NEON DARK STUDIO UI (MAINACTIVITY + JETPACK COMPOSE)
+// 5. OPTIONAL 32-BAR NEON FFT VISUALIZER CONTROLLER (OFF BY DEFAULT)
+// ============================================================================
+
+class OptionalFftController {
+    private var visualizer: Visualizer? = null
+
+    fun start(sessionId: Int) {
+        stop()
+        try {
+            val v = Visualizer(sessionId)
+            val range = Visualizer.getCaptureSizeRange()
+            v.captureSize = range[1].coerceAtMost(1024)
+            v.setDataCaptureListener(
+                object : Visualizer.OnDataCaptureListener {
+                    override fun onWaveFormDataCapture(vis: Visualizer?, waveform: ByteArray?, samplingRate: Int) {}
+                    override fun onFftDataCapture(vis: Visualizer?, fft: ByteArray?, samplingRate: Int) {
+                        if (fft == null || fft.size < 64) return
+                        val bars = MutableList(32) { 0f }
+                        val binCount = fft.size / 2
+                        for (b in 0 until 32) {
+                            val startIdx = ((b * b) * binCount / (32 * 32)).coerceIn(1, binCount - 1)
+                            val endIdx = (((b + 1) * (b + 1)) * binCount / (32 * 32)).coerceIn(startIdx + 1, binCount)
+                            var maxMag = 0f
+                            for (k in startIdx until endIdx) {
+                                val r = fft[2 * k].toFloat()
+                                val im = fft[2 * k + 1].toFloat()
+                                val mag = hypot(r.toDouble(), im.toDouble()).toFloat()
+                                if (mag > maxMag) maxMag = mag
+                            }
+                            bars[b] = (ln(1.0 + maxMag.toDouble()).toFloat() / 5.2f).coerceIn(0f, 1f)
+                        }
+                        DspStateRepository.updateFftBars(bars)
+                    }
+                },
+                Visualizer.getMaxCaptureRate() / 2,
+                false,
+                true
+            )
+            v.enabled = true
+            visualizer = v
+        } catch (_: Throwable) {
+            DspStateRepository.clearFftBars()
+        }
+    }
+
+    fun stop() {
+        try {
+            visualizer?.enabled = false
+            visualizer?.release()
+        } catch (_: Throwable) {
+        } finally {
+            visualizer = null
+            DspStateRepository.clearFftBars()
+        }
+    }
+}
+
+// ============================================================================
+// 6. MAINACTIVITY & v4.2 ULTRA STUDIO 3-TAB JETPACK COMPOSE UI
 // ============================================================================
 
 class MainActivity : ComponentActivity() {
+
+    private val fftController = OptionalFftController()
 
     private val notificationPermissionLauncher = registerForActivityResult(
         ActivityResultContracts.RequestPermission()
     ) {
         DspForegroundService.start(this)
+    }
+
+    private val recordAudioPermissionLauncher = registerForActivityResult(
+        ActivityResultContracts.RequestPermission()
+    ) { granted ->
+        if (granted) {
+            DspStateRepository.setFftEnabled(true)
+            fftController.start(DspStateRepository.state.value.primaryActiveSessionId)
+        } else {
+            DspStateRepository.setFftEnabled(false)
+            Toast.makeText(this, "RECORD_AUDIO denied — Pure Dolby Path active", Toast.LENGTH_SHORT).show()
+        }
     }
 
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -1347,8 +1798,7 @@ class MainActivity : ComponentActivity() {
 
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
             ContextCompat.checkSelfPermission(
-                this,
-                Manifest.permission.POST_NOTIFICATIONS
+                this, Manifest.permission.POST_NOTIFICATIONS
             ) != PackageManager.PERMISSION_GRANTED
         ) {
             notificationPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
@@ -1358,7 +1808,28 @@ class MainActivity : ComponentActivity() {
 
         setContent {
             QuadAtmosStudioTheme {
-                QuadAtmosDashboardScreen()
+                QuadAtmosV42Screen(
+                    onRequestToggleFft = { wantOn ->
+                        if (wantOn) {
+                            if (ContextCompat.checkSelfPermission(
+                                    this, Manifest.permission.RECORD_AUDIO
+                                ) == PackageManager.PERMISSION_GRANTED
+                            ) {
+                                DspStateRepository.setFftEnabled(true)
+                                fftController.start(DspStateRepository.state.value.primaryActiveSessionId)
+                            } else {
+                                recordAudioPermissionLauncher.launch(Manifest.permission.RECORD_AUDIO)
+                            }
+                        } else {
+                            DspStateRepository.setFftEnabled(false)
+                            fftController.stop()
+                        }
+                    },
+                    onStopFft = {
+                        fftController.stop()
+                        DspStateRepository.setFftEnabled(false)
+                    }
+                )
             }
         }
     }
@@ -1366,6 +1837,12 @@ class MainActivity : ComponentActivity() {
     override fun onResume() {
         super.onResume()
         DspStateRepository.refreshEnvironmentFlags(this)
+    }
+
+    override fun onStop() {
+        fftController.stop()
+        DspStateRepository.setFftEnabled(false)
+        super.onStop()
     }
 }
 
@@ -1394,22 +1871,15 @@ private fun QuadAtmosStudioTheme(content: @Composable () -> Unit) {
 }
 
 @Composable
-private fun IconicEqEmblem(
-    accentColor: Color,
-    isEnabled: Boolean
-) {
-    val activeColor = if (isEnabled) accentColor else TextSecondary.copy(alpha = 0.45f)
-    val barHeights = listOf(14.dp, 24.dp, 18.dp, 26.dp, 16.dp)
+private fun IconicEqEmblem(accentColor: Color, isEnabled: Boolean) {
+    val active = if (isEnabled) accentColor else TextSecondary.copy(alpha = 0.45f)
+    val bars = listOf(14.dp, 24.dp, 18.dp, 26.dp, 16.dp)
     Box(
         modifier = Modifier
             .size(44.dp)
             .clip(RoundedCornerShape(12.dp))
-            .background(
-                Brush.verticalGradient(
-                    listOf(activeColor.copy(alpha = 0.22f), CardElevated)
-                )
-            )
-            .border(1.2.dp, activeColor.copy(alpha = 0.7f), RoundedCornerShape(12.dp)),
+            .background(Brush.verticalGradient(listOf(active.copy(alpha = 0.22f), CardElevated)))
+            .border(1.2.dp, active.copy(alpha = 0.7f), RoundedCornerShape(12.dp)),
         contentAlignment = Alignment.BottomCenter
     ) {
         Row(
@@ -1417,12 +1887,9 @@ private fun IconicEqEmblem(
             horizontalArrangement = Arrangement.spacedBy(3.dp),
             verticalAlignment = Alignment.Bottom
         ) {
-            barHeights.forEachIndexed { idx, h ->
-                val barTint = if (idx == 3 && isEnabled) NeonCrimson else activeColor
-                Column(
-                    horizontalAlignment = Alignment.CenterHorizontally,
-                    verticalArrangement = Arrangement.Bottom
-                ) {
+            bars.forEachIndexed { idx, h ->
+                val tint = if (idx == 3 && isEnabled) NeonCrimson else active
+                Column(horizontalAlignment = Alignment.CenterHorizontally) {
                     Box(
                         modifier = Modifier
                             .size(width = 4.dp, height = 2.5.dp)
@@ -1435,7 +1902,7 @@ private fun IconicEqEmblem(
                             .width(3.5.dp)
                             .height(h)
                             .clip(RoundedCornerShape(topStart = 2.dp, topEnd = 2.dp))
-                            .background(barTint)
+                            .background(tint)
                     )
                 }
             }
@@ -1444,53 +1911,99 @@ private fun IconicEqEmblem(
 }
 
 @Composable
-private fun FrequencyCurveCanvas(
+private fun InteractiveEqSplineCanvas(
     bands: List<Float>,
+    fftBars: List<Float>,
+    isFftEnabled: Boolean,
     isHeadphones: Boolean,
+    isBedPlacement: Boolean,
+    isVoiceLock: Boolean,
     accentColor: Color,
-    isBypassed: Boolean
+    isBypassed: Boolean,
+    onDrawBand: (Int, Float) -> Unit
 ) {
-    val effectiveGains = remember(bands, isHeadphones) {
-        bands.mapIndexed { idx, g ->
-            val pre = when {
-                isHeadphones -> 0f
-                idx == 0 -> AcousticSpec.SPEAKER_SHIELD_BAND0_DB
-                idx == 1 -> AcousticSpec.SPEAKER_SHIELD_BAND1_DB
-                else -> 0f
-            }
-            (g + pre).coerceIn(-12f, 12f)
-        }
-    }
     val curveColor = if (isBypassed) TextSecondary.copy(alpha = 0.45f) else accentColor
 
     Box(
         modifier = Modifier
             .fillMaxWidth()
-            .height(104.dp)
-            .clip(RoundedCornerShape(12.dp))
+            .height(145.dp)
+            .clip(RoundedCornerShape(14.dp))
             .background(BgDark)
-            .border(1.dp, curveColor.copy(alpha = 0.35f), RoundedCornerShape(12.dp))
-            .padding(horizontal = 12.dp, vertical = 8.dp)
+            .border(1.dp, curveColor.copy(alpha = 0.4f), RoundedCornerShape(14.dp))
+            .padding(horizontal = 10.dp, vertical = 10.dp)
+            .pointerInput(Unit) {
+                detectTapGestures { offset ->
+                    val w = size.width.toFloat().coerceAtLeast(1f)
+                    val h = size.height.toFloat().coerceAtLeast(1f)
+                    val idx = ((offset.x / w) * (AcousticSpec.BAND_COUNT - 1)).roundToInt()
+                        .coerceIn(0, AcousticSpec.BAND_COUNT - 1)
+                    val db = ((0.5f - (offset.y / h)) * 22f).coerceIn(-10f, 10f)
+                    onDrawBand(idx, db)
+                }
+            }
+            .pointerInput(Unit) {
+                detectDragGestures { change, _ ->
+                    change.consume()
+                    val pos = change.position
+                    val w = size.width.toFloat().coerceAtLeast(1f)
+                    val h = size.height.toFloat().coerceAtLeast(1f)
+                    val idx = ((pos.x / w) * (AcousticSpec.BAND_COUNT - 1)).roundToInt()
+                        .coerceIn(0, AcousticSpec.BAND_COUNT - 1)
+                    val db = ((0.5f - (pos.y / h)) * 22f).coerceIn(-10f, 10f)
+                    onDrawBand(idx, db)
+                }
+            }
     ) {
         Canvas(modifier = Modifier.fillMaxSize()) {
             val w = size.width
             val h = size.height
             val midY = h / 2f
-            val maxDb = 12f
-            val dashEffect = PathEffect.dashPathEffect(floatArrayOf(6f, 6f), 0f)
+            val dash = PathEffect.dashPathEffect(floatArrayOf(6f, 6f), 0f)
 
-            drawLine(Color(0xFF23304A), Offset(0f, h * 0.25f), Offset(w, h * 0.25f), 1f, pathEffect = dashEffect)
+            drawLine(Color(0xFF1F2B42), Offset(0f, h * 0.25f), Offset(w, h * 0.25f), 1f, pathEffect = dash)
             drawLine(Color(0xFF3A4B6E), Offset(0f, midY), Offset(w, midY), 1.5f)
-            drawLine(Color(0xFF23304A), Offset(0f, h * 0.75f), Offset(w, h * 0.75f), 1f, pathEffect = dashEffect)
+            drawLine(Color(0xFF1F2B42), Offset(0f, h * 0.75f), Offset(w, h * 0.75f), 1f, pathEffect = dash)
 
-            val points = effectiveGains.mapIndexed { idx, db ->
-                val x = (idx.toFloat() / (effectiveGains.size - 1).coerceAtLeast(1)) * w
-                val y = midY - (db / maxDb) * (h * 0.44f)
+            // Optional 32-Bar Neon FFT background spectrum (only when user toggled FFT ON)
+            if (isFftEnabled) {
+                val barW = (w / 32f) * 0.68f
+                val step = w / 32f
+                fftBars.forEachIndexed { idx, mag ->
+                    val barH = (mag * h * 0.82f).coerceAtLeast(2f)
+                    drawRoundRect(
+                        color = curveColor.copy(alpha = 0.28f),
+                        topLeft = Offset(idx * step + (step - barW) / 2f, h - barH),
+                        size = Size(barW, barH),
+                        cornerRadius = CornerRadius(3f, 3f)
+                    )
+                }
+            }
+
+            // Compute combined spline points
+            val points = bands.mapIndexed { idx, g ->
+                var eff = g
+                if (isVoiceLock) {
+                    if (idx in 4..6) eff += AcousticSpec.VOICE_LOCK_MID_CUT_DB
+                    if (idx in 10..13) eff += AcousticSpec.VOICE_LOCK_VOCAL_UP_DB
+                }
+                if (!isHeadphones) {
+                    if (idx == 0) eff += AcousticSpec.SHIELD_BAND0_DB
+                    if (idx == 1) eff += AcousticSpec.SHIELD_BAND1_DB
+                    if (idx == 2) eff += AcousticSpec.SHIELD_BAND2_DB
+                    if (isBedPlacement) {
+                        if (idx in 6..8) eff += AcousticSpec.BED_MUD_CUT_DB
+                        if (idx in 16..17) eff += AcousticSpec.BED_AIR_LIFT_DB
+                    }
+                }
+                val clamped = eff.coerceIn(-12f, 12f)
+                val x = (idx.toFloat() / (AcousticSpec.BAND_COUNT - 1)) * w
+                val y = midY - (clamped / 12f) * (h * 0.45f)
                 Offset(x, y)
             }
 
             if (points.size >= 2) {
-                val strokePath = Path().apply {
+                val path = Path().apply {
                     moveTo(points.first().x, points.first().y)
                     for (i in 0 until points.size - 1) {
                         val p0 = points[i]
@@ -1499,26 +2012,26 @@ private fun FrequencyCurveCanvas(
                         cubicTo(cx, p0.y, cx, p1.y, p1.x, p1.y)
                     }
                 }
-                val fillPath = Path().apply {
-                    addPath(strokePath)
+                val fill = Path().apply {
+                    addPath(path)
                     lineTo(points.last().x, midY)
                     lineTo(points.first().x, midY)
                     close()
                 }
                 drawPath(
-                    path = fillPath,
+                    path = fill,
                     brush = Brush.verticalGradient(
-                        listOf(curveColor.copy(alpha = 0.26f), curveColor.copy(alpha = 0.03f))
+                        listOf(curveColor.copy(alpha = 0.26f), curveColor.copy(alpha = 0.02f))
                     )
                 )
                 drawPath(
-                    path = strokePath,
+                    path = path,
                     color = curveColor,
                     style = Stroke(width = 3.0f, cap = StrokeCap.Round, join = StrokeJoin.Round)
                 )
                 points.forEach { pt ->
-                    drawCircle(color = BgDark, radius = 5.0f, center = pt)
-                    drawCircle(color = curveColor, radius = 3.4f, center = pt)
+                    drawCircle(color = BgDark, radius = 4.2f, center = pt)
+                    drawCircle(color = curveColor, radius = 2.8f, center = pt)
                 }
             }
         }
@@ -1527,35 +2040,52 @@ private fun FrequencyCurveCanvas(
 
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
-private fun QuadAtmosDashboardScreen() {
+private fun QuadAtmosV42Screen(
+    onRequestToggleFft: (Boolean) -> Unit,
+    onStopFft: () -> Unit
+) {
     val context = LocalContext.current
-    val uiState by DspStateRepository.state.collectAsState()
+    val lifecycleOwner = LocalLifecycleOwner.current
+    val ui by DspStateRepository.state.collectAsState()
+    val fftBars by DspStateRepository.fftBars.collectAsState()
+
+    var selectedTab by remember { mutableIntStateOf(0) }
     var showAdbDialog by remember { mutableStateOf(false) }
     var showAutoEqDialog by remember { mutableStateOf(false) }
+    var showSaveProfileDialog by remember { mutableStateOf(false) }
+    var showJsonImportDialog by remember { mutableStateOf(false) }
+
+    DisposableEffect(lifecycleOwner) {
+        val observer = LifecycleEventObserver { _, event ->
+            if (event == Lifecycle.Event.ON_STOP) {
+                onStopFft()
+            }
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
+        onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
+    }
 
     val accentColor by animateColorAsState(
         targetValue = when {
-            uiState.isAbBypassHeld -> NeonAmber
-            uiState.activePreset.isHorrorMode -> NeonCrimson
-            uiState.isHeadphoneConnected -> NeonGreen
+            ui.isAbFlatHeld -> NeonAmber
+            ui.activePreset.isHorrorMode && ui.activeCustomProfileName == null -> NeonCrimson
+            ui.activeCustomProfileName != null -> NeonViolet
+            ui.isHeadphoneConnected -> NeonGreen
             else -> NeonCyan
         },
-        label = "studio_accent"
+        label = "v42_accent"
     )
 
-    Surface(
-        modifier = Modifier.fillMaxSize(),
-        color = BgDark
-    ) {
+    Surface(modifier = Modifier.fillMaxSize(), color = BgDark) {
         Column(
             modifier = Modifier
                 .fillMaxSize()
                 .systemBarsPadding()
                 .verticalScroll(rememberScrollState())
-                .padding(horizontal = 20.dp, vertical = 14.dp),
-            verticalArrangement = Arrangement.spacedBy(14.dp)
+                .padding(horizontal = 18.dp, vertical = 12.dp),
+            verticalArrangement = Arrangement.spacedBy(12.dp)
         ) {
-            // --- TOP TELEMETRY BAR ---
+            // --- HEADER & TELEMETRY ---
             Card(
                 modifier = Modifier.fillMaxWidth(),
                 shape = RoundedCornerShape(16.dp),
@@ -1563,10 +2093,8 @@ private fun QuadAtmosDashboardScreen() {
                 border = BorderStroke(1.dp, accentColor.copy(alpha = 0.45f))
             ) {
                 Column(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .padding(16.dp),
-                    verticalArrangement = Arrangement.spacedBy(12.dp)
+                    modifier = Modifier.fillMaxWidth().padding(14.dp),
+                    verticalArrangement = Arrangement.spacedBy(10.dp)
                 ) {
                     Row(
                         modifier = Modifier.fillMaxWidth(),
@@ -1576,50 +2104,45 @@ private fun QuadAtmosDashboardScreen() {
                         Row(
                             modifier = Modifier.weight(1f),
                             verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(12.dp)
+                            horizontalArrangement = Arrangement.spacedBy(10.dp)
                         ) {
-                            IconicEqEmblem(
-                                accentColor = accentColor,
-                                isEnabled = uiState.isMasterEnabled && !uiState.isAbBypassHeld
-                            )
+                            IconicEqEmblem(accentColor, ui.isMasterEnabled && !ui.isAbFlatHeld)
                             Column(modifier = Modifier.weight(1f)) {
                                 Text(
-                                    text = "QUADATMOS DSP v3.1",
+                                    text = "QUADATMOS DSP v4.2",
                                     color = accentColor,
-                                    fontSize = 19.sp,
+                                    fontSize = 18.sp,
                                     fontWeight = FontWeight.Black,
-                                    letterSpacing = 1.3.sp,
+                                    letterSpacing = 1.2.sp,
                                     maxLines = 1,
                                     overflow = TextOverflow.Ellipsis
                                 )
                                 Text(
-                                    text = "Bulletproof 90Hz Tablet Edition • One UI Dolby Companion",
+                                    text = "20-Band Ultra Studio • Tab A9+ Quad HAL",
                                     color = TextSecondary,
-                                    fontSize = 12.sp,
+                                    fontSize = 11.sp,
                                     maxLines = 1,
                                     overflow = TextOverflow.Ellipsis
                                 )
                             }
                         }
 
-                        Spacer(modifier = Modifier.width(8.dp))
-
                         Row(
                             verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                            horizontalArrangement = Arrangement.spacedBy(6.dp)
                         ) {
                             Text(
                                 text = when {
-                                    uiState.isAbBypassHeld -> "RAW A/B"
-                                    uiState.isMasterEnabled -> "DSP ON"
+                                    ui.isAbFlatHeld -> "A/B FLAT"
+                                    ui.isMasterEnabled -> "DSP ON"
                                     else -> "BYPASS"
                                 },
-                                color = if (uiState.isMasterEnabled) accentColor else TextSecondary,
+                                color = if (ui.isMasterEnabled) accentColor else TextSecondary,
                                 fontWeight = FontWeight.Bold,
                                 fontSize = 12.sp
                             )
                             Switch(
-                                checked = uiState.isMasterEnabled,
+                                checked = ui.isMasterEnabled,
                                 onCheckedChange = { checked ->
                                     DspStateRepository.setMasterEnabled(context, checked)
                                     if (checked) DspForegroundService.start(context)
@@ -1636,258 +2159,146 @@ private fun QuadAtmosDashboardScreen() {
 
                     FlowRow(
                         modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.spacedBy(8.dp),
-                        verticalArrangement = Arrangement.spacedBy(8.dp)
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        verticalArrangement = Arrangement.spacedBy(6.dp)
                     ) {
                         TelemetryPill(
-                            label = "SESSIONS: ${uiState.activeSessionCount}",
-                            accent = if (uiState.activeSessionCount > 0) NeonGreen else TextSecondary
-                        )
-
-                        TelemetryPill(
-                            label = if (uiState.isHeadphoneConnected) {
-                                "DOMAIN B: HEADPHONE LAB"
-                            } else {
-                                "DOMAIN A: QUAD SPEAKERS"
-                            },
-                            accent = if (uiState.isHeadphoneConnected) NeonGreen else NeonCyan
-                        )
-
-                        TelemetryPill(
-                            label = uiState.spatializerStatus,
+                            label = String.format(Locale.US, "Pre-Gain %.1fdB", ui.effectivePreGainDb),
                             accent = accentColor
                         )
-
                         TelemetryPill(
-                            label = if (uiState.isDumpPermissionGranted) {
-                                "ENHANCED YOUTUBE HOOK"
-                            } else {
-                                "STANDARD MODE • ADB"
-                            },
-                            accent = if (uiState.isDumpPermissionGranted) NeonGreen else NeonAmber,
-                            onClick = { showAdbDialog = true }
+                            label = String.format(Locale.US, "Whisper +%.1fdB", if (ui.mbc.mbcActive) ui.mbc.vocalLiftDb else 0f),
+                            accent = NeonViolet
                         )
-
                         TelemetryPill(
-                            label = "Import AutoEq 10-Band",
-                            accent = NeonViolet,
-                            onClick = { showAutoEqDialog = true }
+                            label = String.format(Locale.US, "Ceiling %.1fdB", ui.mbc.limiterCeilingDb),
+                            accent = NeonCrimson
                         )
-
                         TelemetryPill(
-                            label = "Fix One UI Sleep",
-                            accent = NeonAmber,
-                            onClick = { launchBatteryOptimizationFix(context) }
+                            label = if (ui.isHeadphoneConnected) "Sub-Shield: OFF (HP)" else "Sub-Shield: ON",
+                            accent = if (ui.isHeadphoneConnected) NeonGreen else NeonAmber
+                        )
+                        TelemetryPill(
+                            label = "SESSIONS: ${ui.activeSessionCount}",
+                            accent = if (ui.activeSessionCount > 0) NeonGreen else TextSecondary
+                        )
+                        TelemetryPill(
+                            label = if (ui.isFftEnabled) "FFT: 32-BAR LIVE" else "FFT: OFF [Pure Dolby]",
+                            accent = if (ui.isFftEnabled) NeonGreen else TextSecondary,
+                            onClick = { onRequestToggleFft(!ui.isFftEnabled) }
                         )
                     }
                 }
             }
 
-            // --- DOMAIN B: HEADPHONE LAB TARGETS (AUTO-UNLOCKED ON HEADPHONES) ---
-            if (uiState.isHeadphoneConnected) {
-                Text(
-                    text = "DOMAIN B — HEADPHONE LAB TARGETS (<88Hz FLAT)",
-                    color = NeonGreen,
-                    fontSize = 11.sp,
-                    fontWeight = FontWeight.Bold,
-                    letterSpacing = 1.4.sp
-                )
-
-                LazyRow(
-                    horizontalArrangement = Arrangement.spacedBy(12.dp),
-                    contentPadding = PaddingValues(end = 8.dp)
-                ) {
-                    items(HeadphoneTarget.entries) { target ->
-                        val isSelected =
-                            target == uiState.activeHeadphoneTarget &&
-                                uiState.activePreset != SoundPreset.CUSTOM_AUTOEQ
-                        HeadphoneTargetCard(
-                            target = target,
-                            isSelected = isSelected,
-                            onClick = { DspStateRepository.selectHeadphoneTarget(context, target) }
-                        )
-                    }
-                }
-            }
-
-            // --- DOMAIN A / MASTER PRESETS ---
-            Text(
-                text = "DOMAIN A — QUAD SPEAKER MASTER PRESETS",
-                color = TextSecondary,
-                fontSize = 11.sp,
-                fontWeight = FontWeight.Bold,
-                letterSpacing = 1.4.sp
-            )
-
-            LazyRow(
-                horizontalArrangement = Arrangement.spacedBy(12.dp),
-                contentPadding = PaddingValues(end = 8.dp)
-            ) {
-                items(SoundPreset.entries) { preset ->
-                    val isSelected = preset == uiState.activePreset
-                    val cardAccent = when {
-                        preset.isHorrorMode -> NeonCrimson
-                        preset == SoundPreset.CUSTOM_AUTOEQ -> NeonViolet
-                        else -> NeonCyan
-                    }
-                    PresetCard(
-                        preset = preset,
-                        isSelected = isSelected,
-                        cardAccent = cardAccent,
-                        onClick = {
-                            if (preset == SoundPreset.CUSTOM_AUTOEQ && !uiState.hasCustomAutoEq) {
-                                showAutoEqDialog = true
-                            } else {
-                                DspStateRepository.selectPreset(context, preset)
-                            }
-                        }
-                    )
-                }
-            }
-
-            // --- 10-BAND PRECISION RACK + LIVE CURVE + HOLD A/B ---
-            Card(
+            // --- 3 CLEAN STUDIO TABS ---
+            val tabTitles = listOf("Studio EQ & Curve", "3-Band MBC & Lab", "Auto, Timer & Profiles")
+            Row(
                 modifier = Modifier.fillMaxWidth(),
-                shape = RoundedCornerShape(16.dp),
-                colors = CardDefaults.cardColors(containerColor = CardSurface),
-                border = BorderStroke(1.dp, accentColor.copy(alpha = 0.35f))
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
             ) {
-                Column(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .padding(16.dp),
-                    verticalArrangement = Arrangement.spacedBy(12.dp)
-                ) {
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.SpaceBetween,
-                        verticalAlignment = Alignment.CenterVertically
+                tabTitles.forEachIndexed { index, title ->
+                    val active = selectedTab == index
+                    Box(
+                        modifier = Modifier
+                            .weight(1f)
+                            .clip(RoundedCornerShape(10.dp))
+                            .background(if (active) accentColor.copy(alpha = 0.2f) else CardSurface)
+                            .border(
+                                1.2.dp,
+                                if (active) accentColor else Color(0xFF232C42),
+                                RoundedCornerShape(10.dp)
+                            )
+                            .clickable { selectedTab = index }
+                            .padding(vertical = 10.dp, horizontal = 6.dp),
+                        contentAlignment = Alignment.Center
                     ) {
-                        Column(modifier = Modifier.weight(1f)) {
-                            Text(
-                                text = "10-BAND CONTIGUOUS POST-EQ RACK",
-                                color = TextPrimary,
-                                fontSize = 14.sp,
-                                fontWeight = FontWeight.Bold,
-                                letterSpacing = 0.9.sp
-                            )
-                            Text(
-                                text = String.format(
-                                    Locale.US,
-                                    "Safe Pre-Gain: %.1f dB  •  Lim: %.1f dB  •  MBC: %s",
-                                    uiState.effectivePreGainDb,
-                                    uiState.activePreset.limiterThresholdDb,
-                                    if (uiState.activePreset.mbcEnabled) "3-BAND ON" else "OFF"
-                                ),
-                                color = accentColor,
-                                fontSize = 11.sp,
-                                fontFamily = FontFamily.Monospace
-                            )
-                        }
-
-                        Spacer(modifier = Modifier.width(8.dp))
-
-                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                            Box(
-                                modifier = Modifier
-                                    .clip(RoundedCornerShape(10.dp))
-                                    .background(if (uiState.isAbBypassHeld) NeonAmber else CardElevated)
-                                    .border(
-                                        1.dp,
-                                        if (uiState.isAbBypassHeld) NeonAmber else accentColor.copy(alpha = 0.7f),
-                                        RoundedCornerShape(10.dp)
-                                    )
-                                    .pointerInput(Unit) {
-                                        detectTapGestures(
-                                            onPress = {
-                                                DspStateRepository.setAbBypassHeld(true)
-                                                try {
-                                                    tryAwaitRelease()
-                                                } finally {
-                                                    DspStateRepository.setAbBypassHeld(false)
-                                                }
-                                            }
-                                        )
-                                    }
-                                    .padding(horizontal = 10.dp, vertical = 8.dp)
-                            ) {
-                                Text(
-                                    text = if (uiState.isAbBypassHeld) "RAW" else "HOLD A/B",
-                                    color = if (uiState.isAbBypassHeld) BgDark else accentColor,
-                                    fontSize = 11.sp,
-                                    fontWeight = FontWeight.Black,
-                                    fontFamily = FontFamily.Monospace
-                                )
-                            }
-
-                            OutlinedButton(
-                                onClick = { DspStateRepository.resetCurrentCurve(context) },
-                                border = BorderStroke(1.dp, accentColor.copy(alpha = 0.7f)),
-                                colors = ButtonDefaults.outlinedButtonColors(contentColor = accentColor),
-                                contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp)
-                            ) {
-                                Text("Reset", fontSize = 12.sp, fontWeight = FontWeight.Bold, maxLines = 1)
-                            }
-                        }
-                    }
-
-                    FrequencyCurveCanvas(
-                        bands = uiState.liveBands,
-                        isHeadphones = uiState.isHeadphoneConnected,
-                        accentColor = accentColor,
-                        isBypassed = !uiState.isMasterEnabled || uiState.isAbBypassHeld
-                    )
-
-                    for (rowIndex in 0 until 5) {
-                        val leftIdx = rowIndex
-                        val rightIdx = rowIndex + 5
-                        Row(
-                            modifier = Modifier.fillMaxWidth(),
-                            horizontalArrangement = Arrangement.spacedBy(14.dp)
-                        ) {
-                            EqBandSliderRow(
-                                modifier = Modifier.weight(1f),
-                                label = AcousticSpec.EQ_LABELS[leftIdx],
-                                gainDb = uiState.liveBands.getOrElse(leftIdx) { 0f },
-                                accentColor = accentColor,
-                                shieldTag = when {
-                                    uiState.isHeadphoneConnected -> null
-                                    leftIdx == 0 -> "SHIELD -2.5"
-                                    leftIdx == 1 -> "SHIELD -1.5"
-                                    else -> null
-                                },
-                                onValueChange = { newVal ->
-                                    DspStateRepository.updateBandGain(context, leftIdx, newVal)
-                                }
-                            )
-
-                            EqBandSliderRow(
-                                modifier = Modifier.weight(1f),
-                                label = AcousticSpec.EQ_LABELS[rightIdx],
-                                gainDb = uiState.liveBands.getOrElse(rightIdx) { 0f },
-                                accentColor = accentColor,
-                                shieldTag = null,
-                                onValueChange = { newVal ->
-                                    DspStateRepository.updateBandGain(context, rightIdx, newVal)
-                                }
-                            )
-                        }
+                        Text(
+                            text = title,
+                            color = if (active) accentColor else TextSecondary,
+                            fontSize = 11.sp,
+                            fontWeight = FontWeight.Bold,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
                     }
                 }
+            }
+
+            // --- TAB CONTENT ---
+            when (selectedTab) {
+                0 -> StudioEqTab(
+                    ui = ui,
+                    fftBars = fftBars,
+                    accentColor = accentColor,
+                    onOpenAutoEq = { showAutoEqDialog = true }
+                )
+                1 -> MbcAndQuadLabTab(
+                    ui = ui,
+                    accentColor = accentColor,
+                    onRequestToggleFft = onRequestToggleFft
+                )
+                else -> AutoTimerProfilesTab(
+                    ui = ui,
+                    accentColor = accentColor,
+                    onOpenSaveProfile = { showSaveProfileDialog = true },
+                    onOpenJsonImport = { showJsonImportDialog = true },
+                    onOpenAutoEq = { showAutoEqDialog = true },
+                    onOpenAdb = { showAdbDialog = true }
+                )
             }
         }
     }
 
-    if (showAdbDialog) {
-        AdbDumpUnlockDialog(
-            isGranted = uiState.isDumpPermissionGranted,
-            onDismiss = { showAdbDialog = false },
-            onCopyCommand = {
-                val clipboard =
-                    context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
-                clipboard.setPrimaryClip(
-                    ClipData.newPlainText("QuadAtmos ADB Command", AcousticSpec.ADB_DUMP_COMMAND)
+    if (showSaveProfileDialog) {
+        SaveProfileDialog(
+            onDismiss = { showSaveProfileDialog = false },
+            onSave = { name ->
+                DspStateRepository.saveAndApplyProfile(
+                    context,
+                    SavedLabProfile(name, ui.effectivePreGainDb, ui.liveBands, ui.mbc)
                 )
+                showSaveProfileDialog = false
+                Toast.makeText(context, "Saved: $name", Toast.LENGTH_SHORT).show()
+            }
+        )
+    }
+
+    if (showJsonImportDialog) {
+        JsonImportDialog(
+            onDismiss = { showJsonImportDialog = false },
+            onImport = { json ->
+                if (DspStateRepository.importProfileFromJson(context, json)) {
+                    showJsonImportDialog = false
+                    Toast.makeText(context, "JSON profile imported", Toast.LENGTH_SHORT).show()
+                } else {
+                    Toast.makeText(context, "Invalid 20-band JSON profile", Toast.LENGTH_SHORT).show()
+                }
+            }
+        )
+    }
+
+    if (showAutoEqDialog) {
+        AutoEqImporterDialog(
+            onDismiss = { showAutoEqDialog = false },
+            onImport = { name, preamp, bands20 ->
+                DspStateRepository.saveAndApplyProfile(
+                    context,
+                    SavedLabProfile(name, preamp, bands20, ui.mbc)
+                )
+                showAutoEqDialog = false
+                Toast.makeText(context, "Imported AutoEq: $name", Toast.LENGTH_SHORT).show()
+            }
+        )
+    }
+
+    if (showAdbDialog) {
+        AdbDumpDialog(
+            isGranted = ui.isDumpPermissionGranted,
+            onDismiss = { showAdbDialog = false },
+            onCopy = {
+                val cb = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+                cb.setPrimaryClip(ClipData.newPlainText("QuadAtmos ADB", AcousticSpec.ADB_DUMP_COMMAND))
                 Toast.makeText(context, "ADB command copied", Toast.LENGTH_SHORT).show()
             },
             onRecheck = {
@@ -1897,171 +2308,555 @@ private fun QuadAtmosDashboardScreen() {
             }
         )
     }
-
-    if (showAutoEqDialog) {
-        AutoEqImporterDialog(
-            onDismiss = { showAutoEqDialog = false },
-            onImportSuccess = { parsed ->
-                DspStateRepository.saveAndApplyCustomAutoEq(context, parsed)
-                showAutoEqDialog = false
-                Toast.makeText(context, "Custom AutoEq imported", Toast.LENGTH_SHORT).show()
-            }
-        )
-    }
 }
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
-private fun TelemetryPill(
-    label: String,
-    accent: Color,
-    onClick: (() -> Unit)? = null
+private fun StudioEqTab(
+    ui: DspUiState,
+    fftBars: List<Float>,
+    accentColor: Color,
+    onOpenAutoEq: () -> Unit
 ) {
-    val shape = RoundedCornerShape(20.dp)
-    val baseModifier = Modifier
-        .clip(shape)
-        .background(accent.copy(alpha = 0.14f))
-        .border(1.dp, accent.copy(alpha = 0.55f), shape)
-        .let { mod -> if (onClick != null) mod.clickable(onClick = onClick) else mod }
-        .padding(horizontal = 12.dp, vertical = 6.dp)
+    val context = LocalContext.current
 
-    Row(
-        modifier = baseModifier,
-        verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.spacedBy(6.dp)
-    ) {
-        Box(
-            modifier = Modifier
-                .size(7.dp)
-                .clip(CircleShape)
-                .background(accent)
-        )
-        Text(
-            text = label,
-            color = TextPrimary,
-            fontSize = 11.sp,
-            fontWeight = FontWeight.SemiBold,
-            fontFamily = FontFamily.Monospace
-        )
-    }
-}
-
-@Composable
-private fun HeadphoneTargetCard(
-    target: HeadphoneTarget,
-    isSelected: Boolean,
-    onClick: () -> Unit
-) {
-    val borderColor = if (isSelected) NeonGreen else Color(0xFF232C42)
-    val bgBrush = if (isSelected) {
-        Brush.verticalGradient(listOf(NeonGreen.copy(alpha = 0.22f), CardSurface))
-    } else {
-        Brush.verticalGradient(listOf(CardSurface, CardSurface))
-    }
-
-    Box(
-        modifier = Modifier
-            .width(220.dp)
-            .clip(RoundedCornerShape(14.dp))
-            .background(bgBrush)
-            .border(if (isSelected) 1.5.dp else 1.dp, borderColor, RoundedCornerShape(14.dp))
-            .clickable(onClick = onClick)
-            .padding(14.dp)
-    ) {
-        Column(verticalArrangement = Arrangement.spacedBy(5.dp)) {
+    Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
+        // Domain B Headphone Target Strip when headphones connected
+        if (ui.isHeadphoneConnected) {
             Text(
-                text = target.title,
-                color = if (isSelected) NeonGreen else TextPrimary,
-                fontSize = 14.sp,
-                fontWeight = FontWeight.Bold,
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis
-            )
-            Text(
-                text = target.subtitle,
-                color = TextSecondary,
-                fontSize = 11.sp,
-                maxLines = 2,
-                overflow = TextOverflow.Ellipsis,
-                lineHeight = 14.sp
-            )
-            Text(
-                text = String.format(Locale.US, "Pre-Gain: %.1f dB", target.preGainDb),
+                text = "HEADPHONE LAB TARGETS (SUB-BASS FLAT)",
                 color = NeonGreen,
-                fontSize = 10.sp,
-                fontFamily = FontFamily.Monospace
+                fontSize = 11.sp,
+                fontWeight = FontWeight.Bold,
+                letterSpacing = 1.2.sp
             )
+            LazyRow(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                items(HeadphoneTarget.entries) { target ->
+                    val sel = target == ui.activeHeadphoneTarget && ui.activeCustomProfileName == null
+                    HeadphoneTargetCard(target, sel) {
+                        DspStateRepository.selectHeadphoneTarget(context, target)
+                    }
+                }
+            }
+        }
+
+        // 5 Speaker Master Presets (250ms Silky Morph)
+        LazyRow(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+            items(SoundPreset.entries) { preset ->
+                val sel = preset == ui.activePreset && ui.activeCustomProfileName == null
+                val cAccent = if (preset.isHorrorMode) NeonCrimson else NeonCyan
+                PresetCard(preset, sel, cAccent) {
+                    DspStateRepository.selectPreset(context, preset)
+                }
+            }
+        }
+
+        // Interactive Touch-to-Draw 90Hz Spline + Quick Studio Toggles
+        Card(
+            modifier = Modifier.fillMaxWidth(),
+            shape = RoundedCornerShape(16.dp),
+            colors = CardDefaults.cardColors(containerColor = CardSurface),
+            border = BorderStroke(1.dp, accentColor.copy(alpha = 0.35f))
+        ) {
+            Column(
+                modifier = Modifier.fillMaxWidth().padding(14.dp),
+                verticalArrangement = Arrangement.spacedBy(10.dp)
+            ) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Text(
+                        text = "TOUCH-TO-DRAW 20-BAND SPLINE",
+                        color = TextPrimary,
+                        fontSize = 13.sp,
+                        fontWeight = FontWeight.Bold
+                    )
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        Box(
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(8.dp))
+                                .background(if (ui.isAbFlatHeld) NeonAmber else CardElevated)
+                                .border(
+                                    1.dp,
+                                    if (ui.isAbFlatHeld) NeonAmber else accentColor.copy(alpha = 0.7f),
+                                    RoundedCornerShape(8.dp)
+                                )
+                                .pointerInput(Unit) {
+                                    detectTapGestures(
+                                        onPress = {
+                                            DspStateRepository.setAbFlatHeld(true)
+                                            try {
+                                                tryAwaitRelease()
+                                            } finally {
+                                                DspStateRepository.setAbFlatHeld(false)
+                                            }
+                                        }
+                                    )
+                                }
+                                .padding(horizontal = 10.dp, vertical = 6.dp)
+                        ) {
+                            Text(
+                                text = if (ui.isAbFlatHeld) "FLAT REF" else "HOLD A/B FLAT",
+                                color = if (ui.isAbFlatHeld) BgDark else accentColor,
+                                fontSize = 11.sp,
+                                fontWeight = FontWeight.Black,
+                                fontFamily = FontFamily.Monospace
+                            )
+                        }
+
+                        OutlinedButton(
+                            onClick = { DspStateRepository.resetCurrentCurve(context) },
+                            border = BorderStroke(1.dp, accentColor.copy(alpha = 0.6f)),
+                            colors = ButtonDefaults.outlinedButtonColors(contentColor = accentColor),
+                            contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp)
+                        ) {
+                            Text("Reset", fontSize = 11.sp, fontWeight = FontWeight.Bold)
+                        }
+                    }
+                }
+
+                InteractiveEqSplineCanvas(
+                    bands = ui.liveBands,
+                    fftBars = fftBars,
+                    isFftEnabled = ui.isFftEnabled,
+                    isHeadphones = ui.isHeadphoneConnected,
+                    isBedPlacement = ui.isBedPlacement,
+                    isVoiceLock = ui.isVoiceLockEnabled,
+                    accentColor = accentColor,
+                    isBypassed = !ui.isMasterEnabled || ui.isAbFlatHeld,
+                    onDrawBand = { idx, db ->
+                        DspStateRepository.updateBandGain(context, idx, db, applyNeighborSmooth = true)
+                    }
+                )
+
+                FlowRow(
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    TelemetryPill(
+                        label = if (ui.isBedPlacement) "Placement: BED / PILLOW" else "Placement: STAND / HAND",
+                        accent = if (ui.isBedPlacement) NeonAmber else NeonCyan,
+                        onClick = { DspStateRepository.setBedPlacement(context, !ui.isBedPlacement) }
+                    )
+                    TelemetryPill(
+                        label = if (ui.isVoiceLockEnabled) "Voice Lock: ON" else "Voice Lock: OFF",
+                        accent = if (ui.isVoiceLockEnabled) NeonGreen else TextSecondary,
+                        onClick = { DspStateRepository.setVoiceLock(context, !ui.isVoiceLockEnabled) }
+                    )
+                    TelemetryPill(
+                        label = if (ui.isNeighborSmoothEnabled) "Neighbor Smooth: ON" else "Neighbor Smooth: OFF",
+                        accent = if (ui.isNeighborSmoothEnabled) NeonViolet else TextSecondary,
+                        onClick = { DspStateRepository.setNeighborSmooth(context, !ui.isNeighborSmoothEnabled) }
+                    )
+                    TelemetryPill(
+                        label = "Import AutoEq",
+                        accent = NeonViolet,
+                        onClick = onOpenAutoEq
+                    )
+                }
+
+                // 20-Band Precision Rack (2 columns x 10 rows)
+                for (row in 0 until 10) {
+                    val left = row
+                    val right = row + 10
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(10.dp)
+                    ) {
+                        EqBandSliderRow(
+                            modifier = Modifier.weight(1f),
+                            label = AcousticSpec.EQ_LABELS[left],
+                            gainDb = ui.liveBands.getOrElse(left) { 0f },
+                            accentColor = accentColor,
+                            badge = when {
+                                ui.isHeadphoneConnected -> null
+                                left == 0 -> "-3.0"
+                                left == 1 -> "-2.0"
+                                left == 2 -> "-1.5"
+                                ui.isBedPlacement && left in 6..8 -> "BED"
+                                else -> null
+                            },
+                            onValueChange = { DspStateRepository.updateBandGain(context, left, it) }
+                        )
+                        EqBandSliderRow(
+                            modifier = Modifier.weight(1f),
+                            label = AcousticSpec.EQ_LABELS[right],
+                            gainDb = ui.liveBands.getOrElse(right) { 0f },
+                            accentColor = accentColor,
+                            badge = when {
+                                !ui.isHeadphoneConnected && ui.isBedPlacement && right in 16..17 -> "AIR"
+                                ui.isVoiceLockEnabled && right in 10..13 -> "VOX"
+                                else -> null
+                            },
+                            onValueChange = { DspStateRepository.updateBandGain(context, right, it) }
+                        )
+                    }
+                }
+            }
         }
     }
 }
 
 @Composable
-private fun PresetCard(
-    preset: SoundPreset,
-    isSelected: Boolean,
-    cardAccent: Color,
-    onClick: () -> Unit
+private fun MbcAndQuadLabTab(
+    ui: DspUiState,
+    accentColor: Color,
+    onRequestToggleFft: (Boolean) -> Unit
 ) {
-    val borderColor = if (isSelected) cardAccent else Color(0xFF232C42)
-    val bgBrush = if (isSelected) {
-        Brush.verticalGradient(listOf(cardAccent.copy(alpha = 0.22f), CardSurface))
-    } else {
-        Brush.verticalGradient(listOf(CardSurface, CardSurface))
-    }
+    val context = LocalContext.current
+    val mbc = ui.mbc
 
+    Card(
+        modifier = Modifier.fillMaxWidth(),
+        shape = RoundedCornerShape(16.dp),
+        colors = CardDefaults.cardColors(containerColor = CardSurface),
+        border = BorderStroke(1.dp, accentColor.copy(alpha = 0.35f))
+    ) {
+        Column(
+            modifier = Modifier.fillMaxWidth().padding(16.dp),
+            verticalArrangement = Arrangement.spacedBy(10.dp)
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Column(modifier = Modifier.weight(1f)) {
+                    Text(
+                        text = "3-BAND MBC & BRICKWALL LAB",
+                        color = TextPrimary,
+                        fontSize = 14.sp,
+                        fontWeight = FontWeight.Bold
+                    )
+                    Text(
+                        text = "Zero-Mute AOSP Architecture (1:1 Transparent when OFF)",
+                        color = TextSecondary,
+                        fontSize = 11.sp
+                    )
+                }
+                Switch(
+                    checked = mbc.mbcActive,
+                    onCheckedChange = { on ->
+                        DspStateRepository.updateMbc(context) { it.copy(mbcActive = on) }
+                    },
+                    colors = SwitchDefaults.colors(checkedThumbColor = BgDark, checkedTrackColor = accentColor)
+                )
+            }
+
+            LabParamSlider("MBC Threshold", mbc.thresholdDb, -40f..0f, "dB", accentColor) { v ->
+                DspStateRepository.updateMbc(context) { it.copy(thresholdDb = v) }
+            }
+            LabParamSlider("Band 0 Bass Clamp (<200Hz)", mbc.band0Ratio, 1f..8f, ":1", NeonAmber) { v ->
+                DspStateRepository.updateMbc(context) { it.copy(band0Ratio = v) }
+            }
+            LabParamSlider("Band 1 Vocal Ratio (200-4k)", mbc.band1Ratio, 1f..6f, ":1", accentColor) { v ->
+                DspStateRepository.updateMbc(context) { it.copy(band1Ratio = v) }
+            }
+            LabParamSlider("Band 1 Whisper Lift", mbc.vocalLiftDb, 0f..5f, "dB", NeonGreen) { v ->
+                DspStateRepository.updateMbc(context) { it.copy(vocalLiftDb = v) }
+            }
+            LabParamSlider("Band 2 Foley Ratio (4k-20k)", mbc.band2Ratio, 1f..6f, ":1", NeonViolet) { v ->
+                DspStateRepository.updateMbc(context) { it.copy(band2Ratio = v) }
+            }
+            LabParamSlider("Band 2 Foley Air Lift", mbc.foleyLiftDb, 0f..4f, "dB", NeonViolet) { v ->
+                DspStateRepository.updateMbc(context) { it.copy(foleyLiftDb = v) }
+            }
+            LabParamSlider("Brickwall Limiter Ceiling", mbc.limiterCeilingDb, -6f..-0.5f, "dB", NeonCrimson) { v ->
+                DspStateRepository.updateMbc(context) { it.copy(limiterCeilingDb = v) }
+            }
+
+            // L/R Balance with 180-deg Reverse-Landscape Auto-Flip
+            LabParamSlider(
+                label = if (ui.isReverseLandscape) "L/R Balance [180° FLIPPED]" else "L/R Quad Balance",
+                value = ui.lrBalanceDb,
+                range = -6f..6f,
+                unit = "dB",
+                color = NeonCyan
+            ) { v ->
+                DspStateRepository.setLrBalance(context, v)
+            }
+
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Column(modifier = Modifier.weight(1f)) {
+                    Text("32-Bar Neon FFT Visualizer", color = TextPrimary, fontSize = 13.sp, fontWeight = FontWeight.Bold)
+                    Text(
+                        "OFF by default to preserve One UI Pure Dolby Offload",
+                        color = TextSecondary,
+                        fontSize = 11.sp
+                    )
+                }
+                Switch(
+                    checked = ui.isFftEnabled,
+                    onCheckedChange = onRequestToggleFft,
+                    colors = SwitchDefaults.colors(checkedThumbColor = BgDark, checkedTrackColor = NeonGreen)
+                )
+            }
+        }
+    }
+}
+
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+private fun AutoTimerProfilesTab(
+    ui: DspUiState,
+    accentColor: Color,
+    onOpenSaveProfile: () -> Unit,
+    onOpenJsonImport: () -> Unit,
+    onOpenAutoEq: () -> Unit,
+    onOpenAdb: () -> Unit
+) {
+    val context = LocalContext.current
+
+    Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
+        // Horror Sleep Timer Card
+        Card(
+            modifier = Modifier.fillMaxWidth(),
+            shape = RoundedCornerShape(16.dp),
+            colors = CardDefaults.cardColors(containerColor = CardSurface),
+            border = BorderStroke(1.dp, NeonCrimson.copy(alpha = 0.4f))
+        ) {
+            Column(
+                modifier = Modifier.fillMaxWidth().padding(14.dp),
+                verticalArrangement = Arrangement.spacedBy(10.dp)
+            ) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Text("HORROR SLEEP TIMER (60s FADE TO -35dB)", color = TextPrimary, fontSize = 13.sp, fontWeight = FontWeight.Bold)
+                    if (ui.sleepTimerRemainingSec > 0) {
+                        val m = ui.sleepTimerRemainingSec / 60
+                        val s = ui.sleepTimerRemainingSec % 60
+                        Text(
+                            text = String.format(Locale.US, "%02d:%02d", m, s),
+                            color = NeonCrimson,
+                            fontSize = 14.sp,
+                            fontWeight = FontWeight.Black,
+                            fontFamily = FontFamily.Monospace
+                        )
+                    }
+                }
+                FlowRow(
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    AcousticSpec.SLEEP_TIMER_OPTIONS_MIN.forEach { mins ->
+                        val active = (mins == 0 && ui.sleepTimerRemainingSec == 0) ||
+                            (mins > 0 && ui.sleepTimerRemainingSec in ((mins - 1) * 60 + 1)..(mins * 60))
+                        TelemetryPill(
+                            label = if (mins == 0) "OFF" else "${mins}m",
+                            accent = if (active) NeonCrimson else TextSecondary,
+                            onClick = { DspStateRepository.setSleepTimerMinutes(context, mins) }
+                        )
+                    }
+                }
+            }
+        }
+
+        // Auto-Switch & System Tools Card
+        Card(
+            modifier = Modifier.fillMaxWidth(),
+            shape = RoundedCornerShape(16.dp),
+            colors = CardDefaults.cardColors(containerColor = CardSurface),
+            border = BorderStroke(1.dp, accentColor.copy(alpha = 0.35f))
+        ) {
+            Column(
+                modifier = Modifier.fillMaxWidth().padding(14.dp),
+                verticalArrangement = Arrangement.spacedBy(10.dp)
+            ) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text("App & Night Auto-Switch (22:30–05:30)", color = TextPrimary, fontSize = 13.sp, fontWeight = FontWeight.Bold)
+                        Text(
+                            "Story/Video apps at night -> Night Horror; Music -> Song (Clear)",
+                            color = TextSecondary,
+                            fontSize = 11.sp
+                        )
+                    }
+                    Switch(
+                        checked = ui.isAutoSwitchEnabled,
+                        onCheckedChange = { DspStateRepository.setAutoSwitchEnabled(context, it) },
+                        colors = SwitchDefaults.colors(checkedThumbColor = BgDark, checkedTrackColor = accentColor)
+                    )
+                }
+
+                FlowRow(
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    TelemetryPill("Grant Notification Listener", NeonCyan) {
+                        try {
+                            context.startActivity(
+                                Intent(Settings.ACTION_NOTIFICATION_LISTENER_SETTINGS).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                            )
+                        } catch (_: Throwable) {
+                        }
+                    }
+                    TelemetryPill("Fix One UI Background Sleep", NeonAmber) {
+                        launchBatteryOptimizationFix(context)
+                    }
+                    TelemetryPill(
+                        if (ui.isDumpPermissionGranted) "DUMP Hook: ACTIVE" else "Unlock YouTube ADB Hook",
+                        if (ui.isDumpPermissionGranted) NeonGreen else NeonAmber,
+                        onClick = onOpenAdb
+                    )
+                }
+            }
+        }
+
+        // Profiles & JSON Export/Import Card
+        Card(
+            modifier = Modifier.fillMaxWidth(),
+            shape = RoundedCornerShape(16.dp),
+            colors = CardDefaults.cardColors(containerColor = CardSurface),
+            border = BorderStroke(1.dp, NeonViolet.copy(alpha = 0.4f))
+        ) {
+            Column(
+                modifier = Modifier.fillMaxWidth().padding(14.dp),
+                verticalArrangement = Arrangement.spacedBy(10.dp)
+            ) {
+                Text("PROFILES & CLIPBOARD JSON SHARE", color = TextPrimary, fontSize = 13.sp, fontWeight = FontWeight.Bold)
+
+                FlowRow(
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    TelemetryPill("+ Save Current Slot", NeonViolet, onClick = onOpenSaveProfile)
+                    TelemetryPill("Copy JSON Profile", NeonCyan) {
+                        val cb = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+                        cb.setPrimaryClip(ClipData.newPlainText("QuadAtmos Profile JSON", DspStateRepository.exportCurrentProfileToJson()))
+                        Toast.makeText(context, "Profile JSON copied", Toast.LENGTH_SHORT).show()
+                    }
+                    TelemetryPill("Import JSON", NeonGreen, onClick = onOpenJsonImport)
+                    TelemetryPill("Import AutoEq Text", NeonAmber, onClick = onOpenAutoEq)
+                }
+
+                if (ui.savedProfiles.isNotEmpty()) {
+                    FlowRow(
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        verticalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        ui.savedProfiles.forEach { prof ->
+                            val active = prof.name == ui.activeCustomProfileName
+                            Row(
+                                modifier = Modifier
+                                    .clip(RoundedCornerShape(10.dp))
+                                    .background(if (active) NeonViolet.copy(alpha = 0.22f) else CardElevated)
+                                    .border(1.dp, if (active) NeonViolet else Color(0xFF28334A), RoundedCornerShape(10.dp))
+                                    .clickable { DspStateRepository.saveAndApplyProfile(context, prof) }
+                                    .padding(horizontal = 10.dp, vertical = 6.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(8.dp)
+                            ) {
+                                Text(prof.name, color = if (active) NeonViolet else TextPrimary, fontSize = 12.sp, fontWeight = FontWeight.Bold)
+                                Text(
+                                    "×", color = TextSecondary, fontSize = 14.sp,
+                                    modifier = Modifier.clickable { DspStateRepository.deleteProfile(context, prof.name) }
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun LabParamSlider(
+    label: String,
+    value: Float,
+    range: ClosedFloatingPointRange<Float>,
+    unit: String,
+    color: Color,
+    onChange: (Float) -> Unit
+) {
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clip(RoundedCornerShape(10.dp))
+            .background(CardElevated)
+            .padding(horizontal = 12.dp, vertical = 6.dp)
+    ) {
+        Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+            Text(label, color = TextPrimary, fontSize = 11.sp, fontWeight = FontWeight.SemiBold)
+            Text(
+                String.format(Locale.US, "%.1f %s", value, unit),
+                color = color, fontSize = 11.sp, fontWeight = FontWeight.Bold, fontFamily = FontFamily.Monospace
+            )
+        }
+        Slider(
+            value = value.coerceIn(range.start, range.endInclusive),
+            onValueChange = onChange,
+            valueRange = range,
+            colors = SliderDefaults.colors(thumbColor = color, activeTrackColor = color, inactiveTrackColor = Color(0xFF28334A))
+        )
+    }
+}
+
+@Composable
+private fun TelemetryPill(label: String, accent: Color, onClick: (() -> Unit)? = null) {
+    val shape = RoundedCornerShape(20.dp)
+    val mod = Modifier
+        .clip(shape)
+        .background(accent.copy(alpha = 0.14f))
+        .border(1.dp, accent.copy(alpha = 0.55f), shape)
+        .let { m -> if (onClick != null) m.clickable(onClick = onClick) else m }
+        .padding(horizontal = 10.dp, vertical = 5.dp)
+
+    Row(modifier = mod, verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(5.dp)) {
+        Box(modifier = Modifier.size(6.dp).clip(CircleShape).background(accent))
+        Text(label, color = TextPrimary, fontSize = 10.sp, fontWeight = FontWeight.SemiBold, fontFamily = FontFamily.Monospace)
+    }
+}
+
+@Composable
+private fun HeadphoneTargetCard(target: HeadphoneTarget, isSelected: Boolean, onClick: () -> Unit) {
+    val border = if (isSelected) NeonGreen else Color(0xFF232C42)
     Box(
         modifier = Modifier
-            .width(240.dp)
+            .width(210.dp)
             .clip(RoundedCornerShape(14.dp))
-            .background(bgBrush)
-            .border(if (isSelected) 1.5.dp else 1.dp, borderColor, RoundedCornerShape(14.dp))
+            .background(if (isSelected) NeonGreen.copy(alpha = 0.16f) else CardSurface)
+            .border(if (isSelected) 1.5.dp else 1.dp, border, RoundedCornerShape(14.dp))
             .clickable(onClick = onClick)
-            .padding(14.dp)
+            .padding(12.dp)
     ) {
-        Column(verticalArrangement = Arrangement.spacedBy(5.dp)) {
-            Text(
-                text = preset.title,
-                color = if (isSelected) cardAccent else TextPrimary,
-                fontSize = 15.sp,
-                fontWeight = FontWeight.Bold,
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis
-            )
-            Text(
-                text = preset.referenceDna,
-                color = NeonAmber,
-                fontSize = 10.sp,
-                fontWeight = FontWeight.SemiBold,
-                fontFamily = FontFamily.Monospace,
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis
-            )
-            Text(
-                text = preset.subtitle,
-                color = TextSecondary,
-                fontSize = 11.sp,
-                maxLines = 2,
-                overflow = TextOverflow.Ellipsis,
-                lineHeight = 14.sp
-            )
-            Spacer(modifier = Modifier.height(2.dp))
-            Text(
-                text = preset.dolbyTip,
-                color = cardAccent,
-                fontSize = 11.sp,
-                fontWeight = FontWeight.SemiBold,
-                fontFamily = FontFamily.Monospace
-            )
-            Text(
-                text = String.format(
-                    Locale.US,
-                    "Pre %.1f dB  |  Lim %.1f dB",
-                    preset.preGainDb,
-                    preset.limiterThresholdDb
-                ),
-                color = TextSecondary,
-                fontSize = 10.sp,
-                fontFamily = FontFamily.Monospace
-            )
+        Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+            Text(target.title, color = if (isSelected) NeonGreen else TextPrimary, fontSize = 13.sp, fontWeight = FontWeight.Bold)
+            Text(target.subtitle, color = TextSecondary, fontSize = 10.sp, maxLines = 2, overflow = TextOverflow.Ellipsis)
+        }
+    }
+}
+
+@Composable
+private fun PresetCard(preset: SoundPreset, isSelected: Boolean, cardAccent: Color, onClick: () -> Unit) {
+    val border = if (isSelected) cardAccent else Color(0xFF232C42)
+    Box(
+        modifier = Modifier
+            .width(225.dp)
+            .clip(RoundedCornerShape(14.dp))
+            .background(if (isSelected) cardAccent.copy(alpha = 0.18f) else CardSurface)
+            .border(if (isSelected) 1.5.dp else 1.dp, border, RoundedCornerShape(14.dp))
+            .clickable(onClick = onClick)
+            .padding(12.dp)
+    ) {
+        Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+            Text(preset.title, color = if (isSelected) cardAccent else TextPrimary, fontSize = 14.sp, fontWeight = FontWeight.Bold, maxLines = 1)
+            Text(preset.referenceDna, color = NeonAmber, fontSize = 9.sp, fontFamily = FontFamily.Monospace, maxLines = 1)
+            Text(preset.subtitle, color = TextSecondary, fontSize = 10.sp, maxLines = 2, lineHeight = 13.sp)
+            Text(preset.dolbyTip, color = cardAccent, fontSize = 10.sp, fontWeight = FontWeight.SemiBold, fontFamily = FontFamily.Monospace)
         }
     }
 }
@@ -2072,188 +2867,142 @@ private fun EqBandSliderRow(
     label: String,
     gainDb: Float,
     accentColor: Color,
-    shieldTag: String?,
+    badge: String?,
     onValueChange: (Float) -> Unit
 ) {
     Column(
         modifier = modifier
             .clip(RoundedCornerShape(10.dp))
             .background(CardElevated)
-            .padding(horizontal = 12.dp, vertical = 8.dp),
-        verticalArrangement = Arrangement.spacedBy(2.dp)
+            .padding(horizontal = 10.dp, vertical = 6.dp)
     ) {
-        Row(
-            modifier = Modifier.fillMaxWidth(),
-            horizontalArrangement = Arrangement.SpaceBetween,
-            verticalAlignment = Alignment.CenterVertically
-        ) {
-            Row(
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(6.dp)
-            ) {
-                Text(
-                    text = "${label} Hz",
-                    color = TextPrimary,
-                    fontSize = 12.sp,
-                    fontWeight = FontWeight.Bold,
-                    fontFamily = FontFamily.Monospace
-                )
-                if (shieldTag != null) {
+        Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
+            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                Text("${label}Hz", color = TextPrimary, fontSize = 11.sp, fontWeight = FontWeight.Bold, fontFamily = FontFamily.Monospace)
+                if (badge != null) {
                     Text(
-                        text = shieldTag,
-                        color = BgDark,
-                        fontSize = 9.sp,
-                        fontWeight = FontWeight.Black,
-                        fontFamily = FontFamily.Monospace,
-                        modifier = Modifier
-                            .clip(RoundedCornerShape(4.dp))
-                            .background(NeonAmber)
-                            .padding(horizontal = 5.dp, vertical = 1.dp)
+                        badge, color = BgDark, fontSize = 8.sp, fontWeight = FontWeight.Black, fontFamily = FontFamily.Monospace,
+                        modifier = Modifier.clip(RoundedCornerShape(4.dp)).background(NeonAmber).padding(horizontal = 4.dp, vertical = 1.dp)
                     )
                 }
             }
-
             Text(
-                text = String.format(Locale.US, "%+.1f dB", gainDb),
+                String.format(Locale.US, "%+.1f", gainDb),
                 color = if (gainDb > 0f) accentColor else TextSecondary,
-                fontSize = 12.sp,
-                fontWeight = FontWeight.Bold,
-                fontFamily = FontFamily.Monospace
+                fontSize = 11.sp, fontWeight = FontWeight.Bold, fontFamily = FontFamily.Monospace
             )
         }
-
         Slider(
-            value = gainDb,
+            value = gainDb.coerceIn(-10f, 10f),
             onValueChange = onValueChange,
             valueRange = -10f..10f,
-            colors = SliderDefaults.colors(
-                thumbColor = accentColor,
-                activeTrackColor = accentColor,
-                inactiveTrackColor = Color(0xFF28334A)
-            )
+            colors = SliderDefaults.colors(thumbColor = accentColor, activeTrackColor = accentColor, inactiveTrackColor = Color(0xFF28334A))
         )
     }
 }
 
 @Composable
-private fun AutoEqImporterDialog(
-    onDismiss: () -> Unit,
-    onImportSuccess: (ParsedAutoEqResult) -> Unit
-) {
-    var inputText by remember { mutableStateOf("") }
-    var errorMsg by remember { mutableStateOf<String?>(null) }
-
+private fun SaveProfileDialog(onDismiss: () -> Unit, onSave: (String) -> Unit) {
+    var name by remember { mutableStateOf("") }
     AlertDialog(
-        onDismissRequest = onDismiss,
-        containerColor = CardSurface,
-        titleContentColor = TextPrimary,
-        textContentColor = TextSecondary,
-        title = { Text("Import AutoEq 10-Band", fontWeight = FontWeight.Bold, fontSize = 16.sp) },
+        onDismissRequest = onDismiss, containerColor = CardSurface, titleContentColor = TextPrimary,
+        title = { Text("Save 20-Band Profile", fontWeight = FontWeight.Bold, fontSize = 16.sp) },
         text = {
-            Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                Text(
-                    text = "Paste EqualizerAPO FixedBandEQ, AutoEq GraphicEQ, or 10 comma-separated dB numbers:",
-                    fontSize = 12.sp
+            OutlinedTextField(
+                value = name, onValueChange = { name = it }, singleLine = true,
+                placeholder = { Text("e.g., Retro Bengali", fontSize = 12.sp) },
+                colors = OutlinedTextFieldDefaults.colors(focusedBorderColor = NeonViolet, focusedTextColor = TextPrimary, unfocusedTextColor = TextPrimary)
+            )
+        },
+        confirmButton = {
+            Button(onClick = { onSave(name.ifBlank { "Custom Lab" }) }, colors = ButtonDefaults.buttonColors(containerColor = NeonViolet, contentColor = BgDark)) {
+                Text("Save", fontWeight = FontWeight.Bold)
+            }
+        },
+        dismissButton = { TextButton(onClick = onDismiss) { Text("Cancel", color = TextSecondary) } }
+    )
+}
+
+@Composable
+private fun JsonImportDialog(onDismiss: () -> Unit, onImport: (String) -> Unit) {
+    var text by remember { mutableStateOf("") }
+    AlertDialog(
+        onDismissRequest = onDismiss, containerColor = CardSurface, titleContentColor = TextPrimary,
+        title = { Text("Import JSON Profile", fontWeight = FontWeight.Bold, fontSize = 16.sp) },
+        text = {
+            OutlinedTextField(
+                value = text, onValueChange = { text = it }, modifier = Modifier.fillMaxWidth().height(140.dp),
+                placeholder = { Text("Paste exported QuadAtmos JSON...", fontSize = 11.sp, fontFamily = FontFamily.Monospace) },
+                colors = OutlinedTextFieldDefaults.colors(focusedBorderColor = NeonGreen, focusedTextColor = TextPrimary, unfocusedTextColor = TextPrimary)
+            )
+        },
+        confirmButton = {
+            Button(onClick = { onImport(text) }, colors = ButtonDefaults.buttonColors(containerColor = NeonGreen, contentColor = BgDark)) {
+                Text("Import", fontWeight = FontWeight.Bold)
+            }
+        },
+        dismissButton = { TextButton(onClick = onDismiss) { Text("Cancel", color = TextSecondary) } }
+    )
+}
+
+@Composable
+private fun AutoEqImporterDialog(onDismiss: () -> Unit, onImport: (String, Float, List<Float>) -> Unit) {
+    var name by remember { mutableStateOf("AutoEq 20-Band") }
+    var text by remember { mutableStateOf("") }
+    var err by remember { mutableStateOf<String?>(null) }
+    AlertDialog(
+        onDismissRequest = onDismiss, containerColor = CardSurface, titleContentColor = TextPrimary,
+        title = { Text("Import AutoEq / Squiglink", fontWeight = FontWeight.Bold, fontSize = 16.sp) },
+        text = {
+            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                OutlinedTextField(
+                    value = name, onValueChange = { name = it }, singleLine = true,
+                    label = { Text("Profile Name", fontSize = 11.sp) },
+                    colors = OutlinedTextFieldDefaults.colors(focusedBorderColor = NeonCyan, focusedTextColor = TextPrimary, unfocusedTextColor = TextPrimary)
                 )
                 OutlinedTextField(
-                    value = inputText,
-                    onValueChange = {
-                        inputText = it
-                        errorMsg = null
-                    },
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .height(145.dp),
-                    placeholder = {
-                        Text(
-                            text = "Preamp: -4.2 dB\nFilter 1: ON PK Fc 31 Hz Gain -1.5 dB Q 1.41...",
-                            fontSize = 11.sp,
-                            fontFamily = FontFamily.Monospace,
-                            color = TextSecondary.copy(alpha = 0.6f)
-                        )
-                    },
-                    colors = OutlinedTextFieldDefaults.colors(
-                        focusedBorderColor = NeonViolet,
-                        unfocusedBorderColor = Color(0xFF2A3550),
-                        focusedTextColor = TextPrimary,
-                        unfocusedTextColor = TextPrimary
-                    )
+                    value = text, onValueChange = { text = it; err = null },
+                    modifier = Modifier.fillMaxWidth().height(130.dp),
+                    placeholder = { Text("Paste FixedBandEQ, GraphicEQ, or 10/20 dB values", fontSize = 11.sp, fontFamily = FontFamily.Monospace) },
+                    colors = OutlinedTextFieldDefaults.colors(focusedBorderColor = NeonViolet, focusedTextColor = TextPrimary, unfocusedTextColor = TextPrimary)
                 )
-                if (errorMsg != null) {
-                    Text(errorMsg ?: "", color = NeonCrimson, fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
-                }
+                if (err != null) Text(err ?: "", color = NeonCrimson, fontSize = 12.sp)
             }
         },
         confirmButton = {
             Button(
                 onClick = {
-                    val parsed = AutoEqParser.parse(inputText)
-                    if (parsed != null) onImportSuccess(parsed)
-                    else errorMsg = "Could not parse 10 EQ bands."
+                    val res = AutoEq20Parser.parseTo20Bands(text)
+                    if (res != null) onImport(name.ifBlank { "AutoEq" }, res.first, res.second)
+                    else err = "Could not parse EQ bands."
                 },
                 colors = ButtonDefaults.buttonColors(containerColor = NeonViolet, contentColor = BgDark)
-            ) {
-                Text("Parse & Save", fontWeight = FontWeight.Bold)
-            }
+            ) { Text("Import", fontWeight = FontWeight.Bold) }
         },
-        dismissButton = {
-            TextButton(onClick = onDismiss) { Text("Cancel", color = TextSecondary) }
-        }
+        dismissButton = { TextButton(onClick = onDismiss) { Text("Cancel", color = TextSecondary) } }
     )
 }
 
 @Composable
-private fun AdbDumpUnlockDialog(
-    isGranted: Boolean,
-    onDismiss: () -> Unit,
-    onCopyCommand: () -> Unit,
-    onRecheck: () -> Unit
-) {
+private fun AdbDumpDialog(isGranted: Boolean, onDismiss: () -> Unit, onCopy: () -> Unit, onRecheck: () -> Unit) {
     AlertDialog(
-        onDismissRequest = onDismiss,
-        containerColor = CardSurface,
-        titleContentColor = TextPrimary,
-        textContentColor = TextSecondary,
-        title = {
-            Text(
-                text = if (isGranted) "Enhanced Hook Active" else "Unlock YouTube / Browser Hook (ADB / Shizuku)",
-                fontWeight = FontWeight.Bold,
-                fontSize = 16.sp
-            )
-        },
+        onDismissRequest = onDismiss, containerColor = CardSurface, titleContentColor = TextPrimary, textContentColor = TextSecondary,
+        title = { Text(if (isGranted) "DUMP Hook Active" else "Unlock YouTube / Chrome Hook", fontWeight = FontWeight.Bold, fontSize = 16.sp) },
         text = {
-            Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                Text(
-                    text = "Run once via ADB or Shizuku shell to enable 2000ms-debounced AudioFlinger session scanning:",
-                    fontSize = 13.sp
-                )
-                Box(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .clip(RoundedCornerShape(8.dp))
-                        .background(BgDark)
-                        .border(1.dp, NeonCyan.copy(alpha = 0.5f), RoundedCornerShape(8.dp))
-                        .padding(10.dp)
-                ) {
-                    Text(
-                        text = AcousticSpec.ADB_DUMP_COMMAND,
-                        color = NeonCyan,
-                        fontSize = 12.sp,
-                        fontFamily = FontFamily.Monospace
-                    )
+            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Text("Run once via ADB or Shizuku shell:", fontSize = 12.sp)
+                Box(modifier = Modifier.fillMaxWidth().clip(RoundedCornerShape(8.dp)).background(BgDark).padding(10.dp)) {
+                    Text(AcousticSpec.ADB_DUMP_COMMAND, color = NeonCyan, fontSize = 11.sp, fontFamily = FontFamily.Monospace)
                 }
             }
         },
         confirmButton = {
-            Button(
-                onClick = onCopyCommand,
-                colors = ButtonDefaults.buttonColors(containerColor = NeonCyan, contentColor = BgDark)
-            ) {
-                Text("Copy Command", fontWeight = FontWeight.Bold)
+            Button(onClick = onCopy, colors = ButtonDefaults.buttonColors(containerColor = NeonCyan, contentColor = BgDark)) {
+                Text("Copy", fontWeight = FontWeight.Bold)
             }
         },
         dismissButton = {
-            Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+            Row {
                 TextButton(onClick = onRecheck) { Text("Re-Check", color = NeonGreen) }
                 TextButton(onClick = onDismiss) { Text("Close", color = TextSecondary) }
             }
@@ -2263,24 +3012,17 @@ private fun AdbDumpUnlockDialog(
 
 private fun launchBatteryOptimizationFix(context: Context) {
     try {
-        val intent = Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS).apply {
-            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-        }
-        context.startActivity(intent)
-    } catch (_: Exception) {
+        context.startActivity(Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
+    } catch (_: Throwable) {
         try {
             @Suppress("BatteryLife")
-            val fallback = Intent(Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS).apply {
-                data = Uri.parse("package:${context.packageName}")
-                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-            }
-            context.startActivity(fallback)
-        } catch (_: Exception) {
-            Toast.makeText(
-                context,
-                "Open Settings > Apps > QuadAtmos DSP > Battery > Unrestricted",
-                Toast.LENGTH_LONG
-            ).show()
+            context.startActivity(
+                Intent(Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS).apply {
+                    data = Uri.parse("package:${context.packageName}")
+                    addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                }
+            )
+        } catch (_: Throwable) {
         }
     }
 }

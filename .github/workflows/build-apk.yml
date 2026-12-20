@@ -1,4 +1,4 @@
-name: Build TabA9Plus QuadAtmos v3.1 APK
+name: Build QuadAtmosDSP v4.2 Masterpiece APK
 
 on:
   push:
@@ -22,7 +22,6 @@ jobs:
           distribution: 'temurin'
           java-version: '17'
 
-
       - name: Set up Gradle 8.7
         uses: gradle/actions/setup-gradle@v4
         with:
@@ -34,5 +33,5 @@ jobs:
       - name: Upload Debug APK
         uses: actions/upload-artifact@v4
         with:
-          name: TabA9Plus-QuadAtmos-v3-APK
+          name: TabA9Plus-QuadAtmos-v4.2-Masterpiece-APK
           path: app/build/outputs/apk/debug/app-debug.apk
