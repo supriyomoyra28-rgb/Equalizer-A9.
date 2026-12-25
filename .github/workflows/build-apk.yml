@@ -1,4 +1,4 @@
-name: Build QuadAtmosDSP v6.0.2 Decade Masterpiece APK
+name: Build QuadAtmosDSP v7.0 Studio Remaster APK
 
 on:
   push:
@@ -15,10 +15,10 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Unpack v6.0.2 ZIP automatically
+      - name: Unpack v7.0 ZIP automatically
         run: |
-          if [ -f QuadAtmosDSP-v6.0.2-DecadeMasterpiece-github.zip ]; then
-            unzip -o QuadAtmosDSP-v6.0.2-DecadeMasterpiece-github.zip
+          if [ -f QuadAtmosDSP-v7.0-StudioRemaster-github.zip ]; then
+            unzip -o QuadAtmosDSP-v7.0-StudioRemaster-github.zip
           fi
 
       - name: Set up JDK 17
@@ -41,5 +41,5 @@ jobs:
       - name: Upload Debug APK
         uses: actions/upload-artifact@v4
         with:
-          name: TabA9Plus-QuadAtmos-v6.0.2-DecadeMasterpiece-APK
+          name: TabA9Plus-QuadAtmos-v7.0-StudioRemaster-APK
           path: app/build/outputs/apk/debug/app-debug.apk
