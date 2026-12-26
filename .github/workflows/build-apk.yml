@@ -1,10 +1,11 @@
-name: Build QuadAtmosDSP v7.0 Studio Remaster APK
+name: Build QuadAtmosDSP v18.0 Omega Singularity Release APK
 
 on:
   push:
     branches:
       - main
       - master
+  pull_request:
   workflow_dispatch:
 
 jobs:
@@ -15,10 +16,16 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Unpack v7.0 ZIP automatically
+      - name: Auto-Extract Latest QuadAtmosDSP ZIP
         run: |
-          if [ -f QuadAtmosDSP-v7.0-StudioRemaster-github.zip ]; then
-            unzip -o QuadAtmosDSP-v7.0-StudioRemaster-github.zip
+          if [ -f "QuadAtmosDSP-v18.0-OmegaSingularity-github.zip" ]; then
+            unzip -o QuadAtmosDSP-v18.0-OmegaSingularity-github.zip
+          else
+            LATEST_ZIP=$(ls -t QuadAtmosDSP-*.zip 2>/dev/null | head -n 1 || true)
+            if [ -n "$LATEST_ZIP" ]; then
+              echo "Extracting $LATEST_ZIP"
+              unzip -o "$LATEST_ZIP"
+            fi
           fi
 
       - name: Set up JDK 17
@@ -32,14 +39,14 @@ jobs:
         with:
           gradle-version: '8.7'
 
-      - name: Run Automated Unit Tests
+      - name: Run Automated Unit & Integration Tests (36 Tests)
         run: gradle testDebugUnitTest --no-daemon --stacktrace
 
-      - name: Build Debug APK
-        run: gradle assembleDebug --no-daemon --stacktrace
+      - name: Build Signed Release APK
+        run: gradle assembleRelease --no-daemon --stacktrace
 
-      - name: Upload Debug APK
+      - name: Upload Signed Release APK
         uses: actions/upload-artifact@v4
         with:
-          name: TabA9Plus-QuadAtmos-v7.0-StudioRemaster-APK
-          path: app/build/outputs/apk/debug/app-debug.apk
+          name: TabA9Plus-QuadAtmos-v18.0-OmegaSingularity-Release-APK
+          path: app/build/outputs/apk/release/app-release.apk
