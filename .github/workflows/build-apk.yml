@@ -1,4 +1,4 @@
-name: Build QuadAtmosDSP v18.0 Omega Singularity Release APK
+name: Build QuadAtmosDSP v20.4 Mastering QC Release APK
 
 on:
   push:
@@ -16,16 +16,16 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Auto-Extract Latest QuadAtmosDSP ZIP
+      - name: Auto-Extract Single Uploaded ZIP (if present)
         run: |
-          if [ -f "QuadAtmosDSP-v18.0-OmegaSingularity-github.zip" ]; then
-            unzip -o QuadAtmosDSP-v18.0-OmegaSingularity-github.zip
-          else
-            LATEST_ZIP=$(ls -t QuadAtmosDSP-*.zip 2>/dev/null | head -n 1 || true)
-            if [ -n "$LATEST_ZIP" ]; then
-              echo "Extracting $LATEST_ZIP"
-              unzip -o "$LATEST_ZIP"
-            fi
+          shopt -s nullglob
+          zips=( *.zip )
+          if [ "${#zips[@]}" -gt 1 ]; then
+            echo "::error::Multiple .zip files found in repo root: ${zips[*]}. Keep only one ZIP."
+            exit 1
+          elif [ "${#zips[@]}" -eq 1 ]; then
+            echo "Extracting ${zips[0]}..."
+            unzip -o "${zips[0]}"
           fi
 
       - name: Set up JDK 17
@@ -39,7 +39,10 @@ jobs:
         with:
           gradle-version: '8.7'
 
-      - name: Run Automated Unit & Integration Tests (36 Tests)
+      - name: Pure-JVM DSP Guard (No android.* in LoudnessAndLimiter.kt)
+        run: '! grep -q "import android\." app/src/main/java/com/taba9plus/quadatmosdsp/LoudnessAndLimiter.kt'
+
+      - name: Run Automated Unit & Integration Tests (58 Tests)
         run: gradle testDebugUnitTest --no-daemon --stacktrace
 
       - name: Build Signed Release APK
@@ -48,5 +51,5 @@ jobs:
       - name: Upload Signed Release APK
         uses: actions/upload-artifact@v4
         with:
-          name: TabA9Plus-QuadAtmos-v18.0-OmegaSingularity-Release-APK
+          name: TabA9Plus-QuadAtmos-v20.4-MasteringQC-Release-APK
           path: app/build/outputs/apk/release/app-release.apk
